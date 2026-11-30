@@ -63,11 +63,19 @@
 - Real-time Bluetooth adapter status, device discovery, signal RSSI meters, battery percentages, and pairing states.
 - Clean connection toggling for wireless headphones and input peripherals.
 
-### 6. 📌 Unified Taskbar Instrument Cluster
+### 6. 🌈 ASUS ROG Aura RGB LED Controller
+- **Native USB HID Driver (`rgb.rs`)**: Communicates directly with ASUS ROG/TUF/Zephyrus/Strix Aura HID controllers (`VID 0x0B05`, including **ROG Strix G15 G513 `PID 0x19B6`**) using the open-source G-Helper / `asusctl` HID protocol (`0x5D 0xB3` hardware effects, `0x5D 0xBC` direct 4-zone + 6-LED chassis lightbar streaming, `0x5A 0xBA` brightness, and `0x5D 0xBD` power-state zones) — zero Armoury Crate or external services required.
+- **18 Lighting Modes**:
+  - **12 Hardware MCU Modes**: Static, Dual-Color Breathe, Color Cycle, Rainbow Wave, Strobe, Starry Night, Digital Rain, Key Highlight, Key Laser, Key Ripple, Comet Sweep, Flash & Dash.
+  - **6 Live Telemetry & Multi-Zone Modes**: Theme Sync (auto-matches your active NetMonitor theme), CPU/GPU Heatmap, AI Fuel Level Sync (turns keyboard & lightbar into a live Antigravity quota bar), Chassis Gradient, Custom 8-Zone Studio, and Racing Dual-Strobe.
+- **Full RGB Aura Studio & Smooth Brightness Slider**: Continuous `0–100%` brightness slider (inside the main RGB card, right-click menu, and Studio), 10 one-click quick preset chips, 12 pro presets, independent 8-zone color pickers (4 Keyboard Zones + 4 Lightbar Segments with G513 L→R flip support), speed, direction, and Awake/Boot/Sleep/Shutdown power-zone matrix.
+- **Modular Widget**: Toggle on/off from **Visible Graphs & Modules**, **Settings**, or by right-clicking any empty space on the main widget bar.
+
+### 7. 📌 Unified Taskbar Instrument Cluster
 - An independent, always-on-top stadium-pill cockpit binnacle (physically region-clipped with Win32 `CreateRoundRectRgn` for crisp rounded edges with zero boxy corners) docked directly above the Windows taskbar.
 - **7 Fluid 240° Circular Dials**: Smoothly damped ~45–60 FPS analog needles with backlit phosphor glow, machined bezels, and floating digital readouts for **CPU**, **RAM**, **GPU**, **VRAM**, **DL**, **UL**, and **FUEL** (with inverted low-fuel reserve warning on the left).
-- Click the **RAM** dial anytime to instantly purge working sets; hover **FUEL** for full quota details.
-- **Per-Widget Context Menus**: Right-clicking any specific module on the main widget shows only options tailored to that gauge/module, while right-clicking the header or background opens the global NetMonitor menu (including toggling the **Hotspot Controls Footer** on or off).
+- **Per-Gauge Right-Click Menus**: Right-clicking any individual dial in the taskbar cluster opens a dedicated menu for that exact gauge — including **Model Group** (`Gemini`, `Claude / GPT`, `All Models`) and **Gauge Metric** (`Lowest`, `Highest`, `Average`, `5h Sprint`, `Weekly`) on the `FUEL` dial, RAM purging & auto-clean on `RAM`, and traffic controls on `DL`/`UL`.
+- **Per-Widget & Empty-Space Menus**: Right-clicking any module or graph on the main widget shows only options specific to that widget, while right-clicking empty space opens a direct **Show / Hide Widgets** toggle menu.
 
 ---
 

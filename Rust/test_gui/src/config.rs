@@ -234,7 +234,11 @@ pub struct WidgetConfig {
     #[serde(default = "default_true")]
     pub show_model_quota: bool,
     #[serde(default = "default_true")]
+    pub show_rgb: bool,
+    #[serde(default = "default_true")]
     pub show_hotspot_controls: bool,
+    #[serde(default)]
+    pub rgb: crate::rgb::RgbSettings,
     pub module_order: Vec<String>,
     pub module_heights: HashMap<String, f32>,
     pub theme: String,
@@ -287,6 +291,18 @@ pub struct WidgetConfig {
     pub hotspot_no_timeout: bool,
     #[serde(default = "default_true")]
     pub hotspot_max_throughput: bool,
+    #[serde(default = "default_fuel_model")]
+    pub taskbar_fuel_model: String,
+    #[serde(default = "default_fuel_mode")]
+    pub taskbar_fuel_mode: String,
+}
+
+fn default_fuel_model() -> String {
+    "gemini".to_string()
+}
+
+fn default_fuel_mode() -> String {
+    "lowest".to_string()
 }
 
 fn default_hotspot_band() -> String {
@@ -319,6 +335,7 @@ impl Default for WidgetConfig {
         heights.insert("network".to_string(), 68.0);
         heights.insert("bluetooth".to_string(), 90.0);
         heights.insert("quota".to_string(), 62.0);
+        heights.insert("rgb".to_string(), 96.0);
         heights.insert("cpu".to_string(), 56.0);
         heights.insert("ram".to_string(), 56.0);
         heights.insert("gpu".to_string(), 56.0);
@@ -345,11 +362,14 @@ impl Default for WidgetConfig {
             show_bluetooth: true,
             show_clients: true,
             show_model_quota: true,
+            show_rgb: true,
             show_hotspot_controls: true,
+            rgb: crate::rgb::RgbSettings::default(),
             module_order: vec![
                 "network".to_string(),
                 "bluetooth".to_string(),
                 "quota".to_string(),
+                "rgb".to_string(),
                 "cpu".to_string(),
                 "ram".to_string(),
                 "gpu".to_string(),
@@ -392,6 +412,8 @@ impl Default for WidgetConfig {
             hotspot_band: "5ghz".to_string(),
             hotspot_no_timeout: true,
             hotspot_max_throughput: true,
+            taskbar_fuel_model: "gemini".to_string(),
+            taskbar_fuel_mode: "lowest".to_string(),
         }
     }
 }
@@ -422,10 +444,18 @@ impl WidgetConfig {
                 }
             }
         }
-        for m in ["network", "bluetooth", "quota", "cpu", "ram", "gpu", "vram", "swap", "disk"] {
+        for m in ["network", "bluetooth", "quota", "rgb", "cpu", "ram", "gpu", "vram", "swap", "disk"] {
             if !cfg.module_order.iter().any(|x| x == m) {
                 if m == "quota" {
                     if let Some(pos) = cfg.module_order.iter().position(|x| x == "bluetooth") {
+                        cfg.module_order.insert(pos + 1, m.to_string());
+                    } else if let Some(pos) = cfg.module_order.iter().position(|x| x == "cpu") {
+                        cfg.module_order.insert(pos, m.to_string());
+                    } else {
+                        cfg.module_order.push(m.to_string());
+                    }
+                } else if m == "rgb" {
+                    if let Some(pos) = cfg.module_order.iter().position(|x| x == "quota") {
                         cfg.module_order.insert(pos + 1, m.to_string());
                     } else if let Some(pos) = cfg.module_order.iter().position(|x| x == "cpu") {
                         cfg.module_order.insert(pos, m.to_string());
@@ -455,6 +485,7 @@ impl WidgetConfig {
                     "network" => 68.0,
                     "bluetooth" => 90.0,
                     "quota" => 62.0,
+                    "rgb" => 96.0,
                     _ => 56.0,
                 };
                 cfg.module_heights.insert(m.to_string(), default_h);
@@ -498,6 +529,7 @@ impl WidgetConfig {
                 "network" => 68.0,
                 "bluetooth" => 90.0,
                 "quota" => 62.0,
+                "rgb" => 64.0,
                 _ => 56.0,
             }
         })

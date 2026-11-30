@@ -114,10 +114,10 @@ impl FluidGraph {
         }
     }
 
-    pub fn render(&mut self, ui: &mut egui::Ui, height: f32, theme: &crate::config::ThemePalette) -> Rect {
-        let (rect, _response) = ui.allocate_exact_size(
+    pub fn render(&mut self, ui: &mut egui::Ui, height: f32, theme: &crate::config::ThemePalette) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), height),
-            egui::Sense::hover(),
+            egui::Sense::click(),
         );
 
         let painter = ui.painter_at(rect);
@@ -136,7 +136,7 @@ impl FluidGraph {
         } else {
             self.render_lines(&painter, rect, theme);
         }
-        rect
+        response
     }
 
     /// Theme-specific layout (see skins.rs). Returns false if the theme has no skin.

@@ -11,6 +11,7 @@
   "show_bluetooth": true,
   "show_clients": true,
   "show_model_quota": true,
+  "show_rgb": true,
   "show_hotspot_controls": true,
   "show_cpu": true,
   "show_ram": true,
@@ -73,5 +74,7 @@
   "auto_clean_ram_threshold_pct": 80,
   "hotspot_band": "5ghz",
   "hotspot_no_timeout": true,
-  "hotspot_max_throughput": true
+  "hotspot_max_throughput": true,
+  "taskbar_fuel_model": "gemini",
+  "taskbar_fuel_mode": "lowest"
 }

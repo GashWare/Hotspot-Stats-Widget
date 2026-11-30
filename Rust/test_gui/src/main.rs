@@ -14,6 +14,7 @@ mod log_viewer;
 mod logger;
 mod memclean;
 mod quota;
+mod rgb;
 mod skins;
 mod stats;
 mod traffic;
@@ -109,6 +110,7 @@ struct NetMonitorApp {
     log_viewer: LogViewerUI,
     tray: SystemTray,
     quota: quota::QuotaCollector,
+    rgb: rgb::RgbController,
 
     // Graphs
     net_graph: FluidGraph,
@@ -123,6 +125,7 @@ struct NetMonitorApp {
     last_position_save: Instant,
     show_settings_modal: bool,
     show_bluetooth_settings_modal: bool,
+    show_rgb_studio_modal: bool,
     show_admin_elevation_modal: bool,
     show_hotspot_password: bool,
     hotspot_opt_status: Option<(Instant, String)>,
@@ -138,7 +141,8 @@ struct NetMonitorApp {
     pre_mini_height: f32,
     is_window_dragging: bool,
     drag_pos: Pos2,
-    show_taskbar_context_menu: bool,
+    taskbar_context_menu_target: Option<String>,
+    taskbar_context_menu_x: f32,
     mem_cleaner: memclean::MemoryCleaner,
     last_auto_clean_interval: Instant,
     last_auto_clean_threshold: Instant,
@@ -306,6 +310,7 @@ impl NetMonitorApp {
 
         log_info("APP", &format!("NetMonitor initialized. Admin: {}, GPU: {}, Theme: {}", is_admin, gpu_info, theme.name));
 
+        let rgb = rgb::RgbController::new(cfg.rgb.clone());
         let mut app = Self {
             config: cfg,
             stats,
@@ -316,6 +321,7 @@ impl NetMonitorApp {
             log_viewer: LogViewerUI::new(),
             tray: SystemTray::new(),
             quota: quota::QuotaCollector::new(),
+            rgb,
             net_graph,
             cpu_graph,
             ram_graph,
@@ -327,6 +333,7 @@ impl NetMonitorApp {
             last_position_save: Instant::now(),
             show_settings_modal: false,
             show_bluetooth_settings_modal: false,
+            show_rgb_studio_modal: false,
             show_admin_elevation_modal: false,
             show_hotspot_password: false,
             hotspot_opt_status: None,
@@ -342,7 +349,8 @@ impl NetMonitorApp {
             pre_mini_height,
             is_window_dragging: false,
             drag_pos: initial_pos,
-            show_taskbar_context_menu: false,
+            taskbar_context_menu_target: None,
+            taskbar_context_menu_x: 48.0,
             mem_cleaner: memclean::MemoryCleaner::new(),
             last_auto_clean_interval: Instant::now(),
             last_auto_clean_threshold: Instant::now() - Duration::from_secs(300),
@@ -594,8 +602,58 @@ impl NetMonitorApp {
 
         // Per-widget focused context menu when right-clicking a specific module/gauge
         if let Some(mod_name) = target_module {
+            if mod_name == "hotspot" {
+                ui.label(RichText::new("HOTSPOT CONTROLS").color(theme.primary).strong().size(11.0));
+                ui.separator();
+                let hs_state = self.hotspot.get_state();
+                let toggle_txt = match hs_state {
+                    HotspotState::On => "◈ Turn Hotspot OFF",
+                    _ => "◈ Turn Hotspot ON",
+                };
+                if ui.button(RichText::new(toggle_txt).color(theme.primary).strong()).clicked() {
+                    if !self.is_admin {
+                        self.show_admin_elevation_modal = true;
+                    } else {
+                        self.hotspot.toggle_hotspot();
+                    }
+                    ui.close();
+                }
+                Self::delayed_menu_button(ui, "◈ Preferred Band", delay_ms, |ui| {
+                    for &(b_id, b_lbl) in &[
+                        ("5ghz", "5 GHz (High Speed)"),
+                        ("2.4ghz", "2.4 GHz (Long Range)"),
+                        ("auto", "Auto (Windows Default)"),
+                    ] {
+                        let sel = self.config.hotspot_band.eq_ignore_ascii_case(b_id);
+                        if ui.selectable_label(sel, b_lbl).clicked() {
+                            self.config.hotspot_band = b_id.to_string();
+                            self.config.save();
+                            self.hotspot.set_preferred_band(b_id.to_string());
+                            ui.close();
+                        }
+                    }
+                });
+                if ui.checkbox(&mut self.config.autostart_hotspot, "Auto-start Hotspot on Launch").changed() {
+                    self.config.save();
+                }
+                if ui.button("✦ Apply Max Throughput Optimizations").clicked() {
+                    self.hotspot.apply_throughput_optimizations(&self.config.selected_wifi_adapter);
+                    self.hotspot_opt_status = Some((Instant::now(), "⚡ 5GHz AC Max Throughput Active!".to_string()));
+                    ui.close();
+                }
+                if ui.checkbox(&mut self.show_hotspot_password, "Reveal Hotspot Password").changed() {}
+                ui.separator();
+                if ui.button(RichText::new("✕ Hide Hotspot Controls Footer").color(theme.warning)).clicked() {
+                    self.config.show_hotspot_controls = false;
+                    self.config.save();
+                    ui.close();
+                }
+                return;
+            }
+
             let (header_title, label_upper) = match mod_name {
                 "quota" => ("AI FUEL TANK", "AI FUEL"),
+                "rgb" => ("ASUS ROG RGB AURA", "RGB"),
                 "network" => ("NETWORK THROUGHPUT", "NETWORK"),
                 "bluetooth" => ("BLUETOOTH HUB", "BLUETOOTH"),
                 "cpu" => ("CPU TELEMETRY", "CPU"),
@@ -610,7 +668,67 @@ impl NetMonitorApp {
             ui.separator();
 
             // 1. Widget-specific primary options
-            if mod_name == "quota" {
+            if mod_name == "rgb" {
+                let pwr_txt = if self.config.rgb.enabled { "◈ Turn RGB OFF" } else { "◈ Turn RGB ON" };
+                if ui.button(RichText::new(pwr_txt).color(theme.primary).strong()).clicked() {
+                    self.config.rgb.enabled = !self.config.rgb.enabled;
+                    self.rgb.apply_settings(&self.config.rgb);
+                    self.config.save();
+                    ui.close();
+                }
+                Self::delayed_menu_button(ui, "◈ Lighting Mode (18 Modes)", delay_ms, |ui| {
+                    for &m in rgb::RgbMode::all() {
+                        if ui.selectable_label(self.config.rgb.mode == m, m.label()).clicked() {
+                            self.config.rgb.mode = m;
+                            self.config.rgb.enabled = true;
+                            self.rgb.apply_settings(&self.config.rgb);
+                            self.config.save();
+                            ui.close();
+                        }
+                    }
+                });
+                Self::delayed_menu_button(ui, "✦ Quick Presets", delay_ms, |ui| {
+                    for p in rgb::RGB_PRESETS {
+                        if ui.button(p.name).clicked() {
+                            self.config.rgb.mode = p.mode;
+                            self.config.rgb.color1 = p.c1;
+                            self.config.rgb.color2 = p.c2;
+                            self.config.rgb.enabled = true;
+                            self.rgb.apply_settings(&self.config.rgb);
+                            self.config.save();
+                            ui.close();
+                        }
+                    }
+                });
+                Self::delayed_menu_button(ui, format!("☀ Brightness ({}%)", self.config.rgb.brightness_pct), delay_ms, |ui| {
+                    let mut pct = self.config.rgb.brightness_pct;
+                    if ui.add(egui::Slider::new(&mut pct, 0..=100).suffix("%")).changed() {
+                        self.config.rgb.set_brightness_pct(pct);
+                        self.rgb.apply_settings(&self.config.rgb);
+                        self.config.save();
+                    }
+                    ui.horizontal(|ui| {
+                        for &(p, lbl) in &[(0u8, "Off"), (33, "33%"), (66, "66%"), (100, "100%")] {
+                            if ui.selectable_label((self.config.rgb.brightness_pct as i32 - p as i32).abs() <= 4, lbl).clicked() {
+                                self.config.rgb.set_brightness_pct(p);
+                                self.rgb.apply_settings(&self.config.rgb);
+                                self.config.save();
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if ui.button("⚙ Open Full RGB Aura Studio...").clicked() {
+                    self.show_rgb_studio_modal = true;
+                    ui.close();
+                }
+                if ui.button("↻ Re-scan ASUS Aura Hardware").clicked() {
+                    self.rgb.rescan();
+                    ui.close();
+                }
+                let hw = self.rgb.get_info();
+                ui.label(RichText::new(hw.device_name).size(9.0).color(theme.text_dim));
+            } else if mod_name == "quota" {
                 Self::delayed_menu_button(ui, "◈ AI Fuel Gauge Style", delay_ms, |ui| {
                     let style_ref = &mut self.config.quota_graph_style;
                     let mut changed = false;
@@ -791,6 +909,7 @@ impl NetMonitorApp {
                     "network" => self.config.show_network = false,
                     "bluetooth" => self.config.show_bluetooth = false,
                     "quota" => self.config.show_model_quota = false,
+                    "rgb" => self.config.show_rgb = false,
                     "cpu" => self.config.show_cpu = false,
                     "ram" => self.config.show_ram = false,
                     "gpu" => self.config.show_gpu = false,
@@ -857,6 +976,9 @@ impl NetMonitorApp {
                 self.config.save();
             }
             if ui.checkbox(&mut self.config.show_model_quota, "AI Model Quota (Antigravity Fuel)").changed() {
+                self.config.save();
+            }
+            if ui.checkbox(&mut self.config.show_rgb, "ASUS ROG RGB LED Controller").changed() {
                 self.config.save();
             }
             if ui.checkbox(&mut self.config.show_clients, "Connected Hotspot Devices").changed() {
@@ -1133,6 +1255,63 @@ impl NetMonitorApp {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
     }
+
+    /// Direct Show/Hide Widgets & Modules menu shown when right-clicking empty space on the main widget bar.
+    fn render_empty_space_menu(&mut self, ui: &mut egui::Ui) {
+        let theme = self.config.get_theme_palette();
+        let delay_ms = self.config.menu_show_delay_ms as u64;
+        ui.style_mut().visuals.override_text_color = Some(theme.text_bright);
+
+        ui.label(RichText::new("✦ SHOW / HIDE WIDGETS").color(theme.primary).strong().size(11.0));
+        ui.separator();
+
+        let mut changed = false;
+        changed |= ui.checkbox(&mut self.config.show_network, "Network Throughput Graph").changed();
+        changed |= ui.checkbox(&mut self.config.show_bluetooth, "Bluetooth Controller & Devices").changed();
+        changed |= ui.checkbox(&mut self.config.show_clients, "Connected Hotspot Devices").changed();
+        changed |= ui.checkbox(&mut self.config.show_model_quota, "AI Model Quota (Fuel Tank)").changed();
+        changed |= ui.checkbox(&mut self.config.show_rgb, "ASUS ROG RGB LED Controller").changed();
+        changed |= ui.checkbox(&mut self.config.show_cpu, "CPU Usage & Top Process").changed();
+        changed |= ui.checkbox(&mut self.config.show_ram, "RAM Usage & Top Process").changed();
+        changed |= ui.checkbox(&mut self.config.show_gpu, "GPU Usage & Temperature").changed();
+        changed |= ui.checkbox(&mut self.config.show_vram, "VRAM Video Memory Usage").changed();
+        changed |= ui.checkbox(&mut self.config.show_swap, "SWAP Memory Usage").changed();
+        changed |= ui.checkbox(&mut self.config.show_disk, "Disk & System Uptime").changed();
+        ui.separator();
+        changed |= ui.checkbox(&mut self.config.show_hotspot_controls, "Hotspot Toggle & Controls").changed();
+        changed |= ui.checkbox(&mut self.config.show_taskbar_gauges, "Taskbar Gauge Cluster").changed();
+
+        if changed {
+            self.config.save();
+        }
+
+        ui.separator();
+        Self::delayed_menu_button(ui, "🎨 Color & Dash Themes", delay_ms, |ui| {
+            for (id, label) in &[
+                ("ferrari_dash", "Ferrari Digital Dash"),
+                ("nissan_300zx", "Nissan 300ZX Digital Dash"),
+                ("matrix", "The Matrix Phosphor"),
+                ("hackers", "Hackers 1995"),
+                ("retro_amber", "80s Retro Amber Dash"),
+                ("vfd_green", "80s VFD Green Phosphor"),
+                ("cyberpunk", "Cyberpunk Neon"),
+                ("synthwave", "Synthwave 1984"),
+                ("corvette_red", "C4 Corvette Cockpit"),
+                ("stealth_monochrome", "Stealth OLED"),
+            ] {
+                if ui.selectable_label(self.config.theme == *id, *label).clicked() {
+                    self.config.apply_theme_preset(id);
+                    self.sync_graph_settings();
+                    self.config.save();
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("⚙ Open Full Settings...").clicked() {
+            self.show_settings_modal = true;
+            ui.close();
+        }
+    }
 }
 
 impl eframe::App for NetMonitorApp {
@@ -1304,9 +1483,24 @@ impl eframe::App for NetMonitorApp {
             self.render_settings_window(&ctx);
         }
 
+        // Feed live system telemetry into RGB controller for reactive modes (Heatmap, AI Fuel, Theme Sync)
+        let q_snap = self.quota.get_data();
+        self.rgb.update_telemetry(rgb::RgbLiveTelemetry {
+            cpu_pct: sys_data.cpu_percent,
+            gpu_pct: sys_data.gpu_percent,
+            fuel_pct: q_snap.gemini_5h_pct,
+            theme_primary: [theme.primary.r(), theme.primary.g(), theme.primary.b()],
+            theme_secondary: [theme.secondary.r(), theme.secondary.g(), theme.secondary.b()],
+        });
+
         // Render Bluetooth Device Manager Modal if requested
         if self.show_bluetooth_settings_modal {
             self.render_bluetooth_settings_modal(&ctx, &theme);
+        }
+
+        // Render Full ASUS ROG RGB Aura Studio Modal if requested
+        if self.show_rgb_studio_modal {
+            self.render_rgb_studio_modal(&ctx, &theme);
         }
 
         // Render Administrator Privileges Elevation Modal if requested
@@ -1359,6 +1553,7 @@ impl eframe::App for NetMonitorApp {
                         "network" => self.config.show_network,
                         "bluetooth" => self.config.show_bluetooth,
                         "quota" => self.config.show_model_quota,
+                        "rgb" => self.config.show_rgb,
                         "cpu" => self.config.show_cpu,
                         "ram" => self.config.show_ram,
                         "gpu" => self.config.show_gpu,
@@ -1385,11 +1580,21 @@ impl eframe::App for NetMonitorApp {
                 if self.config.show_hotspot_controls {
                     self.render_controls_footer(ui, &theme);
                 }
+
+                // Fill any remaining empty space below modules so right-clicking anywhere
+                // in the empty area opens the Show / Hide Widgets quick-add menu!
+                let rem = ui.available_size();
+                if rem.y > 4.0 && rem.x > 10.0 {
+                    let (_, empty_resp) = ui.allocate_exact_size(rem, egui::Sense::click());
+                    empty_resp.context_menu(|ui| {
+                        self.render_empty_space_menu(ui);
+                    });
+                }
             });
 
-        // Attach right-click context menu to any empty background area of the widget
+        // Attach Show / Hide Widgets menu to any empty background area / margins of the widget
         frame_resp.response.context_menu(|ui| {
-            self.render_global_context_menu(ui, None);
+            self.render_empty_space_menu(ui);
         });
 
         // Interactive Resize Borders & Bottom-Right Resize Grip Handle
@@ -1719,6 +1924,7 @@ impl NetMonitorApp {
                     "network" => self.render_network_contents(ui, data, mod_h, theme),
                     "bluetooth" => self.render_bluetooth_contents(ui, theme),
                     "quota" => self.render_quota_contents(ui, mod_h, theme),
+                    "rgb" => self.render_rgb_contents(ui, mod_h, theme),
                     "cpu" => self.render_cpu_contents(ui, data, mod_h, theme),
                     "ram" => self.render_ram_contents(ui, data, mod_h, theme),
                     "gpu" => self.render_gpu_contents(ui, data, mod_h, theme),
@@ -1857,7 +2063,10 @@ impl NetMonitorApp {
         });
 
         // Graph scales with individual module height and theme styling
-        self.net_graph.render(ui, graph_h, theme);
+        let net_resp = self.net_graph.render(ui, graph_h, theme);
+        net_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("network"));
+        });
 
         // Connected Clients
         if self.config.show_clients {
@@ -2445,6 +2654,490 @@ impl NetMonitorApp {
         });
     }
 
+    fn render_rgb_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        graph_h: f32,
+        theme: &config::ThemePalette,
+    ) {
+        let hw = self.rgb.get_info();
+        let preview = self.rgb.get_preview_zones();
+        let mut changed_hw = false;
+
+        // 1. Header Row: Title, Hardware Badge, Master Power Toggle & Studio Button
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new("RGB AURA")
+                    .color(theme.primary)
+                    .monospace()
+                    .strong()
+                    .size(10.0),
+            );
+            let hw_badge = if hw.detected {
+                format!("ROG {:04X}", hw.pid)
+            } else {
+                "PREVIEW".to_string()
+            };
+            ui.label(
+                RichText::new(hw_badge)
+                    .color(if hw.detected { theme.secondary } else { theme.text_dim })
+                    .monospace()
+                    .size(8.5),
+            )
+            .on_hover_text(format!("{}\n{}", hw.device_name, hw.last_status));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(RichText::new("Studio ⚙").size(8.5).color(theme.primary))
+                    .on_hover_text("Open Full ASUS ROG RGB Aura Studio (18 Modes, 8 Zones, Power States, Presets)")
+                    .clicked()
+                {
+                    self.show_rgb_studio_modal = true;
+                }
+                let pwr_lbl = if self.config.rgb.enabled && self.config.rgb.brightness_pct > 0 { "ON" } else { "OFF" };
+                let pwr_col = if self.config.rgb.enabled && self.config.rgb.brightness_pct > 0 { theme.primary } else { theme.redline };
+                if ui
+                    .small_button(RichText::new(pwr_lbl).size(8.5).color(pwr_col).strong())
+                    .on_hover_text("Toggle RGB Lighting Power")
+                    .clicked()
+                {
+                    self.config.rgb.enabled = !self.config.rgb.enabled;
+                    if self.config.rgb.enabled && self.config.rgb.brightness_pct == 0 {
+                        self.config.rgb.set_brightness_pct(100);
+                    }
+                    changed_hw = true;
+                }
+            });
+        });
+
+        // 2. Sculpted ROG Strix Keyboard + Wrap-Around Underglow Lightbar Live Preview
+        let strip_h = (graph_h - 62.0).clamp(24.0, 96.0);
+        let (strip_rect, strip_resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), strip_h),
+            egui::Sense::click(),
+        );
+        {
+            let p = ui.painter_at(strip_rect);
+            p.rect_filled(strip_rect, 4.0, Color32::from_rgb(8, 10, 12));
+            p.rect_stroke(strip_rect, 4.0, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+
+            let kb_h = (strip_rect.height() * 0.64).max(11.0);
+            let bar_h = (strip_rect.height() - kb_h - 6.0).max(4.0);
+            let pad = 4.0;
+            let gap = 2.5;
+            let cell_w = ((strip_rect.width() - pad * 2.0 - gap * 3.0) / 4.0).max(8.0);
+
+            // Top row: 4 Backlit Keyboard Zones with keycap matrix overlay
+            for i in 0..4 {
+                let x = strip_rect.left() + pad + i as f32 * (cell_w + gap);
+                let r = Rect::from_min_size(pos2(x, strip_rect.top() + 2.5), Vec2::new(cell_w, kb_h));
+                let [cr, cg, cb] = preview[i];
+                // Outer backlit bloom
+                p.rect_filled(r.expand(1.0), 3.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 50));
+                // Glowing zone body
+                p.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 205));
+                p.rect_stroke(r, 2.0, Stroke::new(0.8, Color32::from_rgb(cr, cg, cb)), egui::StrokeKind::Inside);
+                // Sculpted keycap grid lines
+                let rows = if kb_h >= 18.0 { 3 } else { 2 };
+                for row in 1..rows {
+                    let ky = r.top() + r.height() * (row as f32 / rows as f32);
+                    p.line_segment(
+                        [pos2(r.left() + 1.5, ky), pos2(r.right() - 1.5, ky)],
+                        Stroke::new(0.7, Color32::from_rgba_unmultiplied(0, 0, 0, 110)),
+                    );
+                }
+                let cols = 4;
+                for col in 1..cols {
+                    let kx = r.left() + r.width() * (col as f32 / cols as f32);
+                    p.line_segment(
+                        [pos2(kx, r.top() + 1.5), pos2(kx, r.bottom() - 1.5)],
+                        Stroke::new(0.6, Color32::from_rgba_unmultiplied(0, 0, 0, 85)),
+                    );
+                }
+            }
+
+            // Bottom row: 4 Wrap-Around Underglow Lightbar Segments with halo
+            let bar_y = strip_rect.top() + 2.5 + kb_h + 2.5;
+            for i in 0..4 {
+                let x = strip_rect.left() + pad + i as f32 * (cell_w + gap);
+                let r = Rect::from_min_size(pos2(x, bar_y), Vec2::new(cell_w, bar_h));
+                let [cr, cg, cb] = preview[i + 4];
+                p.rect_filled(r.expand(1.0), 2.5, Color32::from_rgba_unmultiplied(cr, cg, cb, 65));
+                p.rect_filled(r, 1.5, Color32::from_rgb(cr, cg, cb));
+            }
+        }
+        let strip_resp = strip_resp.on_hover_text(format!(
+            "Mode: {} · Brightness: {}%\nClick to open RGB Aura Studio · Right-click for quick menu",
+            self.config.rgb.mode.label(),
+            self.config.rgb.brightness_pct
+        ));
+        if strip_resp.clicked() {
+            self.show_rgb_studio_modal = true;
+        }
+        strip_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("rgb"));
+        });
+
+        // 3. Smooth Easy-to-Use Brightness Slider (0-100%)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("☀").color(theme.warning).size(10.0))
+                .on_hover_text("RGB Brightness (0-100%)");
+            let slider_w = (ui.available_width() - 42.0).max(60.0);
+            ui.spacing_mut().slider_width = slider_w;
+            let mut bri = self.config.rgb.brightness_pct;
+            if ui
+                .add(egui::Slider::new(&mut bri, 0..=100).show_value(false))
+                .on_hover_text("Drag to adjust RGB Brightness (0-100%)")
+                .changed()
+            {
+                self.config.rgb.set_brightness_pct(bri);
+                changed_hw = true;
+            }
+            ui.label(
+                RichText::new(format!("{:>3}%", self.config.rgb.brightness_pct))
+                    .monospace()
+                    .size(9.0)
+                    .color(theme.text_bright),
+            );
+        });
+
+        // 4. Mode Selector, Primary/Secondary Color Pickers & Speed Pills
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            egui::ComboBox::from_id_salt("rgb_quick_mode")
+                .selected_text(RichText::new(self.config.rgb.mode.label()).size(9.0))
+                .width((ui.available_width() - 122.0).max(70.0))
+                .show_ui(ui, |ui| {
+                    for &m in rgb::RgbMode::all() {
+                        if ui.selectable_value(&mut self.config.rgb.mode, m, m.label()).changed() {
+                            self.config.rgb.enabled = true;
+                            if self.config.rgb.brightness_pct == 0 {
+                                self.config.rgb.set_brightness_pct(100);
+                            }
+                            changed_hw = true;
+                        }
+                    }
+                });
+
+            if ui.color_edit_button_srgb(&mut self.config.rgb.color1).on_hover_text("Primary RGB Color").changed() {
+                self.config.rgb.enabled = true;
+                changed_hw = true;
+            }
+            if ui.color_edit_button_srgb(&mut self.config.rgb.color2).on_hover_text("Secondary RGB Color").changed() {
+                self.config.rgb.enabled = true;
+                changed_hw = true;
+            }
+
+            // Speed quick pills (S / M / F)
+            for &(spd, lbl) in &[
+                (rgb::RgbSpeed::Slow, "S"),
+                (rgb::RgbSpeed::Normal, "M"),
+                (rgb::RgbSpeed::Fast, "F"),
+            ] {
+                if ui
+                    .selectable_label(self.config.rgb.speed == spd, RichText::new(lbl).monospace().size(8.5))
+                    .on_hover_text(format!("Effect Speed: {}", spd.label()))
+                    .clicked()
+                {
+                    self.config.rgb.speed = spd;
+                    changed_hw = true;
+                }
+            }
+        });
+
+        // 5. One-Click Quick Preset Swatch Strip
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let quick_presets: &[(&str, rgb::RgbMode, [u8; 3], [u8; 3])] = &[
+                ("ROG Red", rgb::RgbMode::Static, [255, 0, 38], [120, 0, 20]),
+                ("Cyberpunk", rgb::RgbMode::Gradient, [0, 255, 204], [255, 0, 100]),
+                ("Matrix", rgb::RgbMode::Static, [0, 255, 130], [0, 80, 40]),
+                ("Synthwave", rgb::RgbMode::Gradient, [255, 40, 140], [0, 220, 255]),
+                ("Ice", rgb::RgbMode::Breathe, [140, 230, 255], [20, 90, 255]),
+                ("Amber", rgb::RgbMode::Static, [255, 165, 0], [255, 70, 0]),
+                ("Rainbow", rgb::RgbMode::Rainbow, [255, 60, 220], [0, 220, 255]),
+                ("Heatmap", rgb::RgbMode::Heatmap, [255, 90, 20], [0, 220, 255]),
+                ("AI Fuel", rgb::RgbMode::AiFuelSync, [0, 255, 160], [255, 30, 30]),
+                ("Theme Sync", rgb::RgbMode::ThemeSync, [theme.primary.r(), theme.primary.g(), theme.primary.b()], [theme.secondary.r(), theme.secondary.g(), theme.secondary.b()]),
+            ];
+            let chip_w = ((ui.available_width() - (quick_presets.len() as f32 - 1.0) * 3.0) / quick_presets.len() as f32).clamp(14.0, 28.0);
+            for &(name, mode, c1, c2) in quick_presets {
+                let (cr, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 10.0), egui::Sense::click());
+                let p = ui.painter_at(cr);
+                let col = Color32::from_rgb(c1[0], c1[1], c1[2]);
+                let is_cur = self.config.rgb.mode == mode && (mode.is_software_mode() || self.config.rgb.color1 == c1);
+                p.rect_filled(cr, 2.0, col);
+                let border = if is_cur || resp.hovered() {
+                    Stroke::new(1.3, Color32::WHITE)
+                } else {
+                    Stroke::new(0.6, Color32::from_rgba_unmultiplied(0, 0, 0, 140))
+                };
+                p.rect_stroke(cr, 2.0, border, egui::StrokeKind::Inside);
+                if resp.on_hover_text(format!("Preset: {} ({})", name, mode.label())).clicked() {
+                    self.config.rgb.mode = mode;
+                    self.config.rgb.color1 = c1;
+                    self.config.rgb.color2 = c2;
+                    self.config.rgb.enabled = true;
+                    if self.config.rgb.brightness_pct == 0 {
+                        self.config.rgb.set_brightness_pct(100);
+                    }
+                    changed_hw = true;
+                }
+            }
+        });
+
+        if changed_hw {
+            self.rgb.apply_settings(&self.config.rgb);
+            self.config.save();
+        }
+    }
+
+    fn render_rgb_studio_modal(&mut self, ctx: &egui::Context, theme: &config::ThemePalette) {
+        let mut open = self.show_rgb_studio_modal;
+        let hw = self.rgb.get_info();
+        let preview = self.rgb.get_preview_zones();
+        let mut changed_hw = false;
+        let mut changed_power = false;
+
+        egui::Window::new("ASUS ROG RGB Aura Studio")
+            .open(&mut open)
+            .default_size([460.0, 560.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // 1. Hardware Header
+                    ui.horizontal(|ui| {
+                        let status_col = if hw.detected { theme.primary } else { theme.warning };
+                        ui.label(RichText::new(&hw.device_name).color(status_col).strong().size(11.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("↻ Re-scan USB").clicked() {
+                                self.rgb.rescan();
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(format!("Status: {}", hw.last_status)).size(9.5).color(theme.text_dim));
+                    ui.separator();
+
+                    // 2. Large Live 8-Zone Chassis & Keyboard Preview
+                    let (p_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), egui::Sense::hover());
+                    {
+                        let p = ui.painter_at(p_rect);
+                        p.rect_filled(p_rect, 4.0, theme.graph_bg);
+                        p.rect_stroke(p_rect, 4.0, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+
+                        let pad = 6.0;
+                        let gap = 4.0;
+                        let cw = ((p_rect.width() - pad * 2.0 - gap * 3.0) / 4.0).max(16.0);
+                        let kb_h = 30.0;
+                        let bar_h = 10.0;
+
+                        for i in 0..4 {
+                            let x = p_rect.left() + pad + i as f32 * (cw + gap);
+                            let r = Rect::from_min_size(pos2(x, p_rect.top() + 5.0), Vec2::new(cw, kb_h));
+                            let [cr, cg, cb] = preview[i];
+                            p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(cr, cg, cb, 210));
+                            p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_rgb(cr, cg, cb)), egui::StrokeKind::Inside);
+                            p.text(r.center(), egui::Align2::CENTER_CENTER, format!("KB Z{}", i + 1), egui::FontId::monospace(9.0), Color32::from_rgba_unmultiplied(0, 0, 0, 180));
+                        }
+                        for i in 0..4 {
+                            let x = p_rect.left() + pad + i as f32 * (cw + gap);
+                            let r = Rect::from_min_size(pos2(x, p_rect.top() + 41.0), Vec2::new(cw, bar_h));
+                            let [cr, cg, cb] = preview[i + 4];
+                            p.rect_filled(r, 3.0, Color32::from_rgb(cr, cg, cb));
+                        }
+                    }
+
+                    ui.add_space(4.0);
+
+                    // 3. Master Power, Smooth Brightness Slider, Speed & Direction
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut self.config.rgb.enabled, RichText::new("Master RGB Power").strong()).changed() {
+                            if self.config.rgb.enabled && self.config.rgb.brightness_pct == 0 {
+                                self.config.rgb.set_brightness_pct(100);
+                            }
+                            changed_hw = true;
+                        }
+                        ui.separator();
+                        ui.label("☀ Brightness:");
+                        let mut bri = self.config.rgb.brightness_pct;
+                        if ui.add(egui::Slider::new(&mut bri, 0..=100).suffix("%")).changed() {
+                            self.config.rgb.set_brightness_pct(bri);
+                            changed_hw = true;
+                        }
+                        for &(p, lbl) in &[(0u8, "Off"), (33, "33%"), (66, "66%"), (100, "100%")] {
+                            if ui.selectable_label((self.config.rgb.brightness_pct as i32 - p as i32).abs() <= 4, lbl).clicked() {
+                                self.config.rgb.set_brightness_pct(p);
+                                changed_hw = true;
+                            }
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Speed:");
+                        for &spd in &[rgb::RgbSpeed::Slow, rgb::RgbSpeed::Normal, rgb::RgbSpeed::Fast] {
+                            if ui.selectable_label(self.config.rgb.speed == spd, spd.label()).clicked() {
+                                self.config.rgb.speed = spd;
+                                changed_hw = true;
+                            }
+                        }
+                        ui.separator();
+                        ui.label("Direction:");
+                        if ui.selectable_label(self.config.rgb.direction == 0, "Right →").clicked() {
+                            self.config.rgb.direction = 0;
+                            changed_hw = true;
+                        }
+                        if ui.selectable_label(self.config.rgb.direction == 1, "← Left").clicked() {
+                            self.config.rgb.direction = 1;
+                            changed_hw = true;
+                        }
+                    });
+
+                    ui.separator();
+
+                    // 4. Primary & Secondary Colors
+                    ui.horizontal(|ui| {
+                        ui.label("Primary Color:");
+                        if ui.color_edit_button_srgb(&mut self.config.rgb.color1).changed() {
+                            self.config.rgb.enabled = true;
+                            changed_hw = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label("Secondary Color:");
+                        if ui.color_edit_button_srgb(&mut self.config.rgb.color2).changed() {
+                            self.config.rgb.enabled = true;
+                            changed_hw = true;
+                        }
+                    });
+
+                    ui.separator();
+
+                    // 5. 18 Lighting Modes Grid
+                    ui.label(RichText::new("Lighting Modes (Hardware MCU + Live Reactive):").strong().color(theme.primary));
+                    ui.horizontal_wrapped(|ui| {
+                        for &m in rgb::RgbMode::all() {
+                            let active = self.config.rgb.mode == m;
+                            if ui.selectable_label(active, m.label()).clicked() {
+                                self.config.rgb.mode = m;
+                                self.config.rgb.enabled = true;
+                                changed_hw = true;
+                            }
+                        }
+                    });
+
+                    ui.separator();
+
+                    // 6. 12 One-Click Pro Presets
+                    ui.label(RichText::new("One-Click Presets:").strong().color(theme.secondary));
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in rgb::RGB_PRESETS {
+                            let col = Color32::from_rgb(preset.c1[0], preset.c1[1], preset.c1[2]);
+                            if ui.button(RichText::new(format!("■ {}", preset.name)).color(col).size(10.0)).clicked() {
+                                self.config.rgb.mode = preset.mode;
+                                self.config.rgb.color1 = preset.c1;
+                                self.config.rgb.color2 = preset.c2;
+                                self.config.rgb.enabled = true;
+                                changed_hw = true;
+                            }
+                        }
+                    });
+
+                    ui.separator();
+
+                    // 7. Custom 8-Zone Independent Studio (4 KB Zones + 4 Lightbar Segments)
+                    ui.collapsing(RichText::new("Custom 8-Zone Studio (ROG Strix 4-Zone KB + Lightbar)").strong().color(theme.primary), |ui| {
+                        ui.label(RichText::new("Keyboard Zones (Left → Right):").size(9.5).color(theme.text_dim));
+                        ui.horizontal(|ui| {
+                            for i in 0..4 {
+                                ui.label(format!("Z{}:", i + 1));
+                                if ui.color_edit_button_srgb(&mut self.config.rgb.zones[i]).changed() {
+                                    self.config.rgb.mode = rgb::RgbMode::CustomZones;
+                                    self.config.rgb.enabled = true;
+                                    changed_hw = true;
+                                }
+                            }
+                        });
+                        ui.label(RichText::new("Underglow Lightbar Segments (Left → Right):").size(9.5).color(theme.text_dim));
+                        ui.horizontal(|ui| {
+                            for i in 4..8 {
+                                ui.label(format!("Bar {}:", i - 3));
+                                if ui.color_edit_button_srgb(&mut self.config.rgb.zones[i]).changed() {
+                                    self.config.rgb.mode = rgb::RgbMode::CustomZones;
+                                    self.config.rgb.enabled = true;
+                                    changed_hw = true;
+                                }
+                            }
+                        });
+                        if ui.checkbox(&mut self.config.rgb.g513_lightbar_flip, "ROG Strix G513 Lightbar Direction Fix (L→R)").changed() {
+                            changed_hw = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Sync All Zones → Primary").clicked() {
+                                self.config.rgb.zones = [self.config.rgb.color1; 8];
+                                self.config.rgb.mode = rgb::RgbMode::CustomZones;
+                                self.config.rgb.enabled = true;
+                                changed_hw = true;
+                            }
+                            if ui.small_button("Mirror Keyboard → Lightbar").clicked() {
+                                for i in 0..4 {
+                                    self.config.rgb.zones[i + 4] = self.config.rgb.zones[i];
+                                }
+                                self.config.rgb.mode = rgb::RgbMode::CustomZones;
+                                self.config.rgb.enabled = true;
+                                changed_hw = true;
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    // 8. Hardware Power State Zones (Awake / Boot / Sleep / Shutdown)
+                    ui.collapsing(RichText::new("Hardware Power State Zones (Awake / Boot / Sleep / Shutdown)").strong().color(theme.secondary), |ui| {
+                        egui::Grid::new("rgb_power_grid").striped(true).show(ui, |ui| {
+                            ui.label("");
+                            ui.label("Awake");
+                            ui.label("Boot");
+                            ui.label("Sleep");
+                            ui.label("Shutdown");
+                            ui.end_row();
+
+                            ui.label("Keyboard");
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.awake_kb, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.boot_kb, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.sleep_kb, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.shutdown_kb, "").changed();
+                            ui.end_row();
+
+                            ui.label("Lightbar");
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.awake_bar, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.boot_bar, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.sleep_bar, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.shutdown_bar, "").changed();
+                            ui.end_row();
+
+                            ui.label("Lid Logo");
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.awake_logo, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.boot_logo, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.sleep_logo, "").changed();
+                            changed_power |= ui.checkbox(&mut self.config.rgb.power.shutdown_logo, "").changed();
+                            ui.end_row();
+                        });
+                    });
+                });
+            });
+
+        self.show_rgb_studio_modal = open;
+        if changed_hw {
+            self.rgb.apply_settings(&self.config.rgb);
+            self.config.save();
+        }
+        if changed_power {
+            self.rgb.apply_power_zones(&self.config.rgb);
+            self.config.save();
+        }
+    }
+
     fn render_cpu_contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -2474,7 +3167,10 @@ impl NetMonitorApp {
                 .monospace()
                 .size(10.0),
         );
-        self.cpu_graph.render(ui, graph_h, theme);
+        let cpu_resp = self.cpu_graph.render(ui, graph_h, theme);
+        cpu_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("cpu"));
+        });
     }
 
     fn render_ram_contents(
@@ -2521,12 +3217,12 @@ impl NetMonitorApp {
             })
             .inner;
 
-        let graph_rect = self.ram_graph.render(ui, graph_h, theme);
-        let graph_resp = ui.interact(graph_rect, ui.id().with("ram_graph_clean_click"), egui::Sense::click());
+        let graph_resp = self.ram_graph.render(ui, graph_h, theme);
+        let graph_rect = graph_resp.rect;
 
         Self::draw_ram_clean_overlay(ui, graph_rect, &status, theme);
 
-        let hover_txt = "Click to free RAM — trims the working set of every accessible process";
+        let hover_txt = "Click to free RAM — trims the working set of every accessible process (Right-click for RAM options)";
         let label_resp = label_resp.on_hover_text(hover_txt);
         let graph_resp = graph_resp.on_hover_text(hover_txt);
         if label_resp.hovered() || graph_resp.hovered() {
@@ -2535,6 +3231,12 @@ impl NetMonitorApp {
         if label_resp.clicked() || graph_resp.clicked() {
             self.mem_cleaner.start();
         }
+        label_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("ram"));
+        });
+        graph_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("ram"));
+        });
         if status.phase == memclean::CleanPhase::Running || Self::ram_feedback_visible(&status) {
             ui.ctx().request_repaint();
         }
@@ -2701,7 +3403,10 @@ impl NetMonitorApp {
                 .monospace()
                 .size(10.0),
         );
-        self.gpu_graph.render(ui, graph_h, theme);
+        let gpu_resp = self.gpu_graph.render(ui, graph_h, theme);
+        gpu_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("gpu"));
+        });
     }
 
     fn render_vram_contents(
@@ -2721,7 +3426,10 @@ impl NetMonitorApp {
                 .monospace()
                 .size(10.0),
         );
-        self.vram_graph.render(ui, graph_h, theme);
+        let vram_resp = self.vram_graph.render(ui, graph_h, theme);
+        vram_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("vram"));
+        });
     }
 
     fn render_swap_contents(
@@ -2741,7 +3449,10 @@ impl NetMonitorApp {
                 .monospace()
                 .size(10.0),
         );
-        self.swap_graph.render(ui, graph_h, theme);
+        let swap_resp = self.swap_graph.render(ui, graph_h, theme);
+        swap_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("swap"));
+        });
     }
 
     fn render_disk_contents(
@@ -2764,7 +3475,10 @@ impl NetMonitorApp {
                 .monospace()
                 .size(10.0),
         );
-        self.disk_graph.render(ui, graph_h, theme);
+        let disk_resp = self.disk_graph.render(ui, graph_h, theme);
+        disk_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("disk"));
+        });
     }
 
     fn render_controls_footer(&mut self, ui: &mut egui::Ui, theme: &config::ThemePalette) {
@@ -2801,13 +3515,17 @@ impl NetMonitorApp {
             theme,
         );
 
-        if btn_resp.on_hover_text("Toggle Windows Mobile Hotspot").clicked() {
+        let btn_resp = btn_resp.on_hover_text("Toggle Windows Mobile Hotspot (Right-click for Hotspot options)");
+        if btn_resp.clicked() {
             if !self.is_admin {
                 self.show_admin_elevation_modal = true;
             } else {
                 self.hotspot.toggle_hotspot();
             }
         }
+        btn_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("hotspot"));
+        });
 
         ui.horizontal(|ui| {
             if ui.checkbox(&mut self.config.autostart_hotspot, RichText::new("⚡ Auto-start").size(9.0).color(theme.text_dim)).changed() {
@@ -3229,6 +3947,9 @@ impl NetMonitorApp {
                     if ui.checkbox(&mut self.config.show_model_quota, "AI Model Quota (Antigravity Fuel)").changed() {
                         self.config.save();
                     }
+                    if ui.checkbox(&mut self.config.show_rgb, "ASUS ROG RGB LED Controller").changed() {
+                        self.config.save();
+                    }
                     if ui.checkbox(&mut self.config.show_hotspot_controls, "Hotspot Toggle & Controls Footer").changed() {
                         self.config.save();
                     }
@@ -3634,13 +4355,44 @@ impl NetMonitorApp {
         let mut next_x = current_x;
         let mut set_width: Option<f32> = None;
         let mut save_needed = false;
-        let mut toggle_menu = false;
+        let mut clicked_menu_target: Option<(String, f32)> = None;
         let mut focus_main = false;
         let mut trigger_ram_clean = false;
         let ram_status = self.mem_cleaner.status();
 
         // Compute targets & smoothly damp all taskbar gauges for buttery 60fps needle motion
         let q_data = self.quota.get_data();
+        let target_fuel = {
+            let (p5h, pwk, all_vals): (f32, f32, &[f32]) = match self.config.taskbar_fuel_model.as_str() {
+                "claude" => (
+                    q_data.claude_5h_pct,
+                    q_data.claude_weekly_pct,
+                    &[q_data.claude_5h_pct, q_data.claude_weekly_pct],
+                ),
+                "all" => (
+                    q_data.gemini_5h_pct.min(q_data.claude_5h_pct),
+                    q_data.gemini_weekly_pct.min(q_data.claude_weekly_pct),
+                    &[
+                        q_data.gemini_5h_pct,
+                        q_data.gemini_weekly_pct,
+                        q_data.claude_5h_pct,
+                        q_data.claude_weekly_pct,
+                    ],
+                ),
+                _ => (
+                    q_data.gemini_5h_pct,
+                    q_data.gemini_weekly_pct,
+                    &[q_data.gemini_5h_pct, q_data.gemini_weekly_pct],
+                ),
+            };
+            match self.config.taskbar_fuel_mode.as_str() {
+                "highest" => all_vals.iter().copied().fold(0.0f32, f32::max),
+                "average" => all_vals.iter().copied().sum::<f32>() / (all_vals.len() as f32),
+                "5h" => p5h,
+                "weekly" => pwk,
+                _ => all_vals.iter().copied().fold(100.0f32, f32::min), // "lowest"
+            }
+        };
         let target_dl = ((sys_data.net_dl_bps / 5_000_000.0) * 100.0).clamp(0.0, 100.0) as f32;
         let target_ul = ((sys_data.net_ul_bps / 2_000_000.0) * 100.0).clamp(0.0, 100.0) as f32;
         let dt = self.tb_smooth.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.1);
@@ -3662,7 +4414,7 @@ impl NetMonitorApp {
         smooth_step(&mut self.tb_smooth.vram, sys_data.vram_percent);
         smooth_step(&mut self.tb_smooth.dl, target_dl);
         smooth_step(&mut self.tb_smooth.ul, target_ul);
-        smooth_step(&mut self.tb_smooth.fuel, q_data.gemini_5h_pct);
+        smooth_step(&mut self.tb_smooth.fuel, target_fuel);
 
         let decay = 8.0 * dt;
         let update_peak = |pk: &mut f32, val: f32| {
@@ -3758,9 +4510,7 @@ impl NetMonitorApp {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(next_x, y_pos)));
                     }
 
-                    if resp.secondary_clicked() || resize_resp.secondary_clicked() {
-                        toggle_menu = true;
-                    }
+                    let mut any_secondary_click = resp.secondary_clicked() || resize_resp.secondary_clicked();
 
                     if resp.double_clicked() {
                         focus_main = true;
@@ -3776,6 +4526,8 @@ impl NetMonitorApp {
                             Stroke::new(2.0, theme.primary),
                         );
                     }
+
+                    let mut gauge_rects: Vec<(&'static str, Rect)> = Vec::with_capacity(7);
 
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -3799,7 +4551,7 @@ impl NetMonitorApp {
 
                         // 1. CPU Dial
                         let cpu_val = format!("{:.0}", sm.cpu);
-                        Self::draw_micro_gauge(
+                        let cpu_rect = Self::draw_micro_gauge(
                             ui,
                             "CPU",
                             sm.cpu,
@@ -3810,8 +4562,9 @@ impl NetMonitorApp {
                             theme,
                             false,
                         );
+                        gauge_rects.push(("cpu", cpu_rect));
 
-                        // 2. RAM Dial (click to free RAM)
+                        // 2. RAM Dial (click to free RAM, right-click for RAM options)
                         let ram_val = format!("{:.0}", sm.ram);
                         let ram_rect = Self::draw_micro_gauge(
                             ui,
@@ -3826,15 +4579,19 @@ impl NetMonitorApp {
                         );
                         let ram_resp = ui
                             .interact(ram_rect, ui.id().with("tb_ram_clean"), egui::Sense::click())
-                            .on_hover_text("Click to free RAM");
+                            .on_hover_text("Click to free RAM · Right-click for RAM options");
                         if ram_resp.clicked() {
                             trigger_ram_clean = true;
                         }
+                        if ram_resp.secondary_clicked() {
+                            any_secondary_click = true;
+                        }
                         Self::draw_micro_ram_clean_badge(ui, ram_rect, &ram_status, theme);
+                        gauge_rects.push(("ram", ram_rect));
 
                         // 3. GPU Dial
                         let gpu_val = format!("{:.0}", sm.gpu);
-                        Self::draw_micro_gauge(
+                        let gpu_rect = Self::draw_micro_gauge(
                             ui,
                             "GPU",
                             sm.gpu,
@@ -3845,10 +4602,11 @@ impl NetMonitorApp {
                             theme,
                             false,
                         );
+                        gauge_rects.push(("gpu", gpu_rect));
 
                         // 4. VRAM Dial
                         let vram_val = format!("{:.0}", sm.vram);
-                        Self::draw_micro_gauge(
+                        let vram_rect = Self::draw_micro_gauge(
                             ui,
                             "VRAM",
                             sm.vram,
@@ -3859,6 +4617,7 @@ impl NetMonitorApp {
                             theme,
                             false,
                         );
+                        gauge_rects.push(("vram", vram_rect));
 
                         // 5. DL Dial
                         let dl_val = if sys_data.net_dl_bps >= 1_000_000.0 {
@@ -3868,7 +4627,7 @@ impl NetMonitorApp {
                         } else {
                             format!("{:.0}B", sys_data.net_dl_bps)
                         };
-                        Self::draw_micro_gauge(
+                        let dl_rect = Self::draw_micro_gauge(
                             ui,
                             "DL",
                             sm.dl,
@@ -3879,6 +4638,7 @@ impl NetMonitorApp {
                             theme,
                             false,
                         );
+                        gauge_rects.push(("dl", dl_rect));
 
                         // 6. UL Dial
                         let ul_val = if sys_data.net_ul_bps >= 1_000_000.0 {
@@ -3888,7 +4648,7 @@ impl NetMonitorApp {
                         } else {
                             format!("{:.0}B", sys_data.net_ul_bps)
                         };
-                        Self::draw_micro_gauge(
+                        let ul_rect = Self::draw_micro_gauge(
                             ui,
                             "UL",
                             sm.ul,
@@ -3899,6 +4659,7 @@ impl NetMonitorApp {
                             theme,
                             false,
                         );
+                        gauge_rects.push(("ul", ul_rect));
 
                         if show_quota {
                             // 7. AI Model Quota / Fuel Dial (inverted: full = healthy, low = red reserve alert!)
@@ -3914,22 +4675,61 @@ impl NetMonitorApp {
                                 theme,
                                 true,
                             );
+                            let model_lbl = match self.config.taskbar_fuel_model.as_str() {
+                                "claude" => "Claude / GPT",
+                                "all" => "All Models",
+                                _ => "Gemini",
+                            };
+                            let mode_lbl = match self.config.taskbar_fuel_mode.as_str() {
+                                "highest" => "Highest",
+                                "average" => "Average",
+                                "5h" => "5h Sprint",
+                                "weekly" => "Weekly",
+                                _ => "Lowest",
+                            };
                             let tip = format!(
-                                "AI Model Fuel (Antigravity)\nGemini 5h Limit: {:.0}% ({})\nGemini Wk Limit: {:.0}% ({})\nClaude/GPT 5h: {:.0}% · Wk: {:.0}%\nLanguage Server: {}",
+                                "AI Model Fuel ({} · {} = {:.0}%)\nGemini 5h: {:.0}% ({}) · Wk: {:.0}% ({})\nClaude/GPT 5h: {:.0}% ({}) · Wk: {:.0}% ({})\nLanguage Server: {}\nRight-click to switch model / Lowest / Highest / Average",
+                                model_lbl, mode_lbl, target_fuel,
                                 q_data.gemini_5h_pct, q_data.gemini_5h_reset,
                                 q_data.gemini_weekly_pct, q_data.gemini_weekly_reset,
-                                q_data.claude_5h_pct, q_data.claude_weekly_pct,
+                                q_data.claude_5h_pct, q_data.claude_5h_reset,
+                                q_data.claude_weekly_pct, q_data.claude_weekly_reset,
                                 q_data.status_text
                             );
-                            ui.interact(fuel_rect, ui.id().with("tb_fuel_hover"), egui::Sense::hover())
+                            let fuel_resp = ui
+                                .interact(fuel_rect, ui.id().with("tb_fuel_hover"), egui::Sense::click())
                                 .on_hover_text(tip);
+                            if fuel_resp.secondary_clicked() {
+                                any_secondary_click = true;
+                            }
+                            gauge_rects.push(("fuel", fuel_rect));
                         }
                     });
+
+                    // Determine which specific gauge (or the bar grip) was right-clicked
+                    if any_secondary_click {
+                        let ptr = ui.ctx().input(|i| i.pointer.interact_pos());
+                        let mut matched: Option<(String, f32)> = None;
+                        if let Some(pos) = ptr {
+                            for (name, r) in &gauge_rects {
+                                if r.contains(pos) {
+                                    matched = Some(((*name).to_string(), current_x + r.left()));
+                                    break;
+                                }
+                            }
+                        }
+                        clicked_menu_target = Some(matched.unwrap_or_else(|| ("bar".to_string(), current_x)));
+                    }
                 });
         });
 
-        if toggle_menu {
-            self.show_taskbar_context_menu = !self.show_taskbar_context_menu;
+        if let Some((target, anchor_x)) = clicked_menu_target {
+            if self.taskbar_context_menu_target.as_deref() == Some(target.as_str()) {
+                self.taskbar_context_menu_target = None;
+            } else {
+                self.taskbar_context_menu_target = Some(target);
+                self.taskbar_context_menu_x = anchor_x;
+            }
         }
 
         if trigger_ram_clean {
@@ -3940,12 +4740,18 @@ impl NetMonitorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        // Dedicated context menu that floats cleanly ABOVE the taskbar into full view
-        if self.show_taskbar_context_menu {
+        // Dedicated per-gauge context menu floating cleanly ABOVE the right-clicked taskbar dial
+        if let Some(active_target) = self.taskbar_context_menu_target.clone() {
             let menu_vp_id = egui::ViewportId::from_hash_of("netmonitor_taskbar_menu_vp");
-            let menu_w = 296.0f32;
-            let menu_h = 250.0f32;
-            let menu_x = current_x.clamp(8.0, (scr_w - menu_w - 8.0).max(8.0));
+            let menu_w = 290.0f32;
+            let menu_h = match active_target.as_str() {
+                "ram" => 245.0f32,
+                "fuel" => 320.0f32,
+                "dl" | "ul" => 225.0f32,
+                "bar" => 235.0f32,
+                _ => 185.0f32,
+            };
+            let menu_x = self.taskbar_context_menu_x.clamp(8.0, (scr_w - menu_w - 8.0).max(8.0));
             let menu_y = (y_pos - menu_h - 6.0).max(10.0);
 
             window_fx::pin_taskbar_window_topmost("NetMonitor Micro-Gauges Menu");
@@ -3961,11 +4767,16 @@ impl NetMonitorApp {
                 .with_taskbar(false);
 
             let mut close_menu = false;
+            let mut switch_target: Option<String> = None;
             let mut reset_to_x: Option<f32> = None;
             let mut set_width: Option<f32> = None;
             let mut toggle_hide = false;
             let mut request_focus_main = false;
             let mut trigger_clean_now = false;
+            let mut trigger_reset_net = false;
+            let mut trigger_open_inspector = false;
+            let mut trigger_refresh_quota = false;
+            let mut sync_graphs = false;
 
             ctx.show_viewport_immediate(menu_vp_id, menu_builder, |m_ctx, _class| {
                 egui::CentralPanel::default()
@@ -3977,86 +4788,318 @@ impl NetMonitorApp {
                             .inner_margin(egui::Margin::symmetric(10, 8)),
                     )
                     .show(m_ctx, |ui| {
-                        ui.label(RichText::new("⚙ TASKBAR MICRO-GAUGES").strong().color(theme.primary));
-                        ui.separator();
-
-                        if ui.button(RichText::new("✦ Clean Working Set RAM Now").color(theme.primary).strong()).clicked() {
-                            trigger_clean_now = true;
-                            close_menu = true;
-                        }
-
-                        // Automated Memory Optimization Sub-section
-                        ui.collapsing(RichText::new("⚙ Auto-Clean RAM Options").color(theme.secondary).size(10.5), |ui| {
-                            let int_label = format!("Every {} mins", self.config.auto_clean_ram_interval_mins);
-                            if ui.checkbox(&mut self.config.auto_clean_ram_interval_enabled, int_label).changed() {
-                                self.last_auto_clean_interval = Instant::now();
-                                self.config.save();
-                            }
-                            if self.config.auto_clean_ram_interval_enabled {
+                        match active_target.as_str() {
+                            "cpu" => {
+                                ui.label(RichText::new("◈ CPU MICRO-GAUGE").strong().color(theme.primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0}% · {:.1} GHz · Top: {}",
+                                        sys_data.cpu_percent, sys_data.cpu_freq_ghz, sys_data.top_cpu_process
+                                    ))
+                                    .size(9.5)
+                                    .color(theme.text_dim),
+                                );
+                                ui.separator();
+                                ui.label(RichText::new("Main Widget CPU Style:").size(9.5).color(theme.secondary));
                                 ui.horizontal(|ui| {
-                                    for &m in &[5u32, 10, 15, 30] {
-                                        if ui.selectable_label(self.config.auto_clean_ram_interval_mins == m, format!("{}m", m)).clicked() {
-                                            self.config.auto_clean_ram_interval_mins = m;
-                                            self.last_auto_clean_interval = Instant::now();
+                                    for &(id, lbl) in &[("dash", "Dash"), ("line", "Line"), ("block", "Blocks")] {
+                                        if ui.selectable_label(self.config.cpu_graph_style == id, lbl).clicked() {
+                                            self.config.cpu_graph_style = id.to_string();
+                                            sync_graphs = true;
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                                if ui.checkbox(&mut self.config.show_cpu, "Show CPU in Main Widget").changed() {
+                                    self.config.save();
+                                }
+                                if ui.checkbox(&mut self.config.fluid_graphs, "Fluid Needle Animations").changed() {
+                                    sync_graphs = true;
+                                    self.config.save();
+                                }
+                            }
+                            "ram" => {
+                                ui.label(RichText::new("◈ RAM MICRO-GAUGE").strong().color(theme.primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0}% ({:.1}/{:.1} GB) · Top: {}",
+                                        sys_data.ram_percent, sys_data.ram_used_gb, sys_data.ram_total_gb, sys_data.top_ram_process
+                                    ))
+                                    .size(9.5)
+                                    .color(theme.text_dim),
+                                );
+                                ui.separator();
+                                if ui.button(RichText::new("✦ Clean Working Set RAM Now").color(theme.primary).strong()).clicked() {
+                                    trigger_clean_now = true;
+                                    close_menu = true;
+                                }
+                                ui.collapsing(RichText::new("⚙ Auto-Clean RAM Options").color(theme.secondary).size(10.0), |ui| {
+                                    let int_label = format!("Every {} mins", self.config.auto_clean_ram_interval_mins);
+                                    if ui.checkbox(&mut self.config.auto_clean_ram_interval_enabled, int_label).changed() {
+                                        self.last_auto_clean_interval = Instant::now();
+                                        self.config.save();
+                                    }
+                                    if self.config.auto_clean_ram_interval_enabled {
+                                        ui.horizontal(|ui| {
+                                            for &m in &[5u32, 10, 15, 30] {
+                                                if ui.selectable_label(self.config.auto_clean_ram_interval_mins == m, format!("{}m", m)).clicked() {
+                                                    self.config.auto_clean_ram_interval_mins = m;
+                                                    self.last_auto_clean_interval = Instant::now();
+                                                    self.config.save();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    let thresh_label = format!("If RAM ≥ {}%", self.config.auto_clean_ram_threshold_pct);
+                                    if ui.checkbox(&mut self.config.auto_clean_ram_threshold_enabled, thresh_label).changed() {
+                                        self.config.save();
+                                    }
+                                    if self.config.auto_clean_ram_threshold_enabled {
+                                        ui.horizontal(|ui| {
+                                            for &pct in &[70u8, 80, 85, 90] {
+                                                if ui.selectable_label(self.config.auto_clean_ram_threshold_pct == pct, format!("{}%", pct)).clicked() {
+                                                    self.config.auto_clean_ram_threshold_pct = pct;
+                                                    self.config.save();
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Style:").size(9.5).color(theme.secondary));
+                                    for &(id, lbl) in &[("dash", "Dash"), ("line", "Line"), ("block", "Blocks")] {
+                                        if ui.selectable_label(self.config.ram_graph_style == id, lbl).clicked() {
+                                            self.config.ram_graph_style = id.to_string();
+                                            sync_graphs = true;
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                                if ui.checkbox(&mut self.config.show_ram, "Show RAM in Main Widget").changed() {
+                                    self.config.save();
+                                }
+                            }
+                            "gpu" => {
+                                ui.label(RichText::new("◈ GPU MICRO-GAUGE").strong().color(theme.primary));
+                                let g_temp = if sys_data.gpu_temp.is_empty() { String::new() } else { format!(" · {}°C", sys_data.gpu_temp) };
+                                ui.label(
+                                    RichText::new(format!("{:.0}%{} ({})", sys_data.gpu_percent, g_temp, sys_data.gpu_name))
+                                        .size(9.5)
+                                        .color(theme.text_dim),
+                                );
+                                ui.separator();
+                                ui.label(RichText::new("Main Widget GPU Style:").size(9.5).color(theme.secondary));
+                                ui.horizontal(|ui| {
+                                    for &(id, lbl) in &[("dash", "Dash"), ("line", "Line"), ("block", "Blocks")] {
+                                        if ui.selectable_label(self.config.gpu_graph_style == id, lbl).clicked() {
+                                            self.config.gpu_graph_style = id.to_string();
+                                            sync_graphs = true;
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                                if ui.checkbox(&mut self.config.show_gpu, "Show GPU in Main Widget").changed() {
+                                    self.config.save();
+                                }
+                                if ui.checkbox(&mut self.config.fluid_graphs, "Fluid Needle Animations").changed() {
+                                    sync_graphs = true;
+                                    self.config.save();
+                                }
+                            }
+                            "vram" => {
+                                ui.label(RichText::new("◈ VRAM MICRO-GAUGE").strong().color(theme.primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0}% ({:.1} / {:.1} GB)",
+                                        sys_data.vram_percent, sys_data.vram_used_gb, sys_data.vram_total_gb
+                                    ))
+                                    .size(9.5)
+                                    .color(theme.text_dim),
+                                );
+                                ui.separator();
+                                ui.label(RichText::new("Main Widget VRAM Style:").size(9.5).color(theme.secondary));
+                                ui.horizontal(|ui| {
+                                    for &(id, lbl) in &[("dash", "Dash"), ("line", "Line"), ("block", "Blocks")] {
+                                        if ui.selectable_label(self.config.vram_graph_style == id, lbl).clicked() {
+                                            self.config.vram_graph_style = id.to_string();
+                                            sync_graphs = true;
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                                if ui.checkbox(&mut self.config.show_vram, "Show VRAM in Main Widget").changed() {
+                                    self.config.save();
+                                }
+                                if ui.checkbox(&mut self.config.fluid_graphs, "Fluid Needle Animations").changed() {
+                                    sync_graphs = true;
+                                    self.config.save();
+                                }
+                            }
+                            "dl" | "ul" => {
+                                let hdr = if active_target == "dl" { "◈ DOWNLOAD MICRO-GAUGE" } else { "◈ UPLOAD MICRO-GAUGE" };
+                                ui.label(RichText::new(hdr).strong().color(theme.primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "DL: {} · UL: {}",
+                                        format_bytes(sys_data.net_dl_bps, true),
+                                        format_bytes(sys_data.net_ul_bps, true)
+                                    ))
+                                    .size(9.5)
+                                    .color(theme.text_dim),
+                                );
+                                ui.separator();
+                                if ui.button("↻ Reset Peak & Total Counters").clicked() {
+                                    trigger_reset_net = true;
+                                    close_menu = true;
+                                }
+                                if ui.checkbox(&mut self.config.hotspot_traffic_only, "Hotspot Traffic Only").changed() {
+                                    self.stats.set_hotspot_only(self.config.hotspot_traffic_only);
+                                    self.config.save();
+                                }
+                                if ui.button("◈ Open Traffic Inspector & Blocker").clicked() {
+                                    trigger_open_inspector = true;
+                                    close_menu = true;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Style:").size(9.5).color(theme.secondary));
+                                    for &(id, lbl) in &[("dash", "Dash"), ("line", "Line"), ("block", "Blocks")] {
+                                        if ui.selectable_label(self.config.net_graph_style == id, lbl).clicked() {
+                                            self.config.net_graph_style = id.to_string();
+                                            sync_graphs = true;
                                             self.config.save();
                                         }
                                     }
                                 });
                             }
+                            "fuel" => {
+                                ui.label(RichText::new("◈ AI FUEL MICRO-GAUGE").strong().color(theme.primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Gemini — 5H: {:.0}% ({}) · WK: {:.0}% ({})",
+                                        q_data.gemini_5h_pct, q_data.gemini_5h_reset, q_data.gemini_weekly_pct, q_data.gemini_weekly_reset
+                                    ))
+                                    .size(9.0)
+                                    .color(theme.text_dim),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Claude/GPT — 5H: {:.0}% ({}) · WK: {:.0}% ({})",
+                                        q_data.claude_5h_pct, q_data.claude_5h_reset, q_data.claude_weekly_pct, q_data.claude_weekly_reset
+                                    ))
+                                    .size(9.0)
+                                    .color(theme.secondary),
+                                );
+                                ui.separator();
 
-                            let thresh_label = format!("If RAM ≥ {}%", self.config.auto_clean_ram_threshold_pct);
-                            if ui.checkbox(&mut self.config.auto_clean_ram_threshold_enabled, thresh_label).changed() {
-                                self.config.save();
-                            }
-                            if self.config.auto_clean_ram_threshold_enabled {
-                                ui.horizontal(|ui| {
-                                    for &pct in &[70u8, 80, 85, 90] {
-                                        if ui.selectable_label(self.config.auto_clean_ram_threshold_pct == pct, format!("{}%", pct)).clicked() {
-                                            self.config.auto_clean_ram_threshold_pct = pct;
+                                ui.label(RichText::new("Model Group:").size(9.5).color(theme.primary));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(id, lbl) in &[
+                                        ("gemini", "Gemini"),
+                                        ("claude", "Claude / GPT"),
+                                        ("all", "All Models"),
+                                    ] {
+                                        if ui.selectable_label(self.config.taskbar_fuel_model == id, lbl).clicked() {
+                                            self.config.taskbar_fuel_model = id.to_string();
                                             self.config.save();
                                         }
                                     }
                                 });
-                            }
-                        });
 
-                        ui.separator();
-                        if ui.button("⌖ Snap Lower-Left Empty Space").clicked() {
-                            reset_to_x = Some(48.0);
-                            close_menu = true;
-                        }
-                        if ui.button("⌖ Snap Far-Left (x=16)").clicked() {
-                            reset_to_x = Some(16.0);
-                            close_menu = true;
-                        }
-                        if ui.button("⌖ Snap Center-Left (x=180)").clicked() {
-                            reset_to_x = Some(180.0);
-                            close_menu = true;
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Width Preset:").color(theme.secondary).size(10.0));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for &(lbl, w_val) in &[
-                                ("460px", 460.0f32),
-                                ("520px", 520.0),
-                                ("580px", 580.0),
-                                ("640px", 640.0),
-                            ] {
-                                let active = (gauge_w - w_val).abs() < 15.0;
-                                if ui.selectable_label(active, lbl).clicked() {
-                                    set_width = Some(w_val);
+                                ui.label(RichText::new("Gauge Metric (5h vs Weekly):").size(9.5).color(theme.primary));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(id, lbl) in &[
+                                        ("lowest", "Lowest"),
+                                        ("highest", "Highest"),
+                                        ("average", "Average"),
+                                        ("5h", "5h Sprint"),
+                                        ("weekly", "Weekly"),
+                                    ] {
+                                        if ui.selectable_label(self.config.taskbar_fuel_mode == id, lbl).clicked() {
+                                            self.config.taskbar_fuel_mode = id.to_string();
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+
+                                ui.separator();
+                                if ui.button("↻ Refresh Quota Now").clicked() {
+                                    trigger_refresh_quota = true;
+                                    close_menu = true;
+                                }
+                                ui.label(RichText::new("Main Widget Fuel Tank Style:").size(9.5).color(theme.secondary));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(id, lbl) in &[
+                                        ("dash", "Auto"),
+                                        ("twin_dial", "Dials"),
+                                        ("digital_bar", "LCD"),
+                                        ("vertical_tubes", "Cells"),
+                                        ("arc_rings", "Rings"),
+                                        ("hud_telemetry", "HUD"),
+                                    ] {
+                                        if ui.selectable_label(self.config.quota_graph_style == id, lbl).clicked() {
+                                            self.config.quota_graph_style = id.to_string();
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                                if ui.checkbox(&mut self.config.show_model_quota, "Show AI Fuel Gauge").changed() {
+                                    self.config.save();
+                                }
+                            }
+                            _ => {
+                                // "bar" — Taskbar Cluster Layout & Position Controls
+                                ui.label(RichText::new("⚙ TASKBAR GAUGE CLUSTER").strong().color(theme.primary));
+                                ui.separator();
+                                if ui.button("⌖ Snap Lower-Left Empty Space").clicked() {
+                                    reset_to_x = Some(48.0);
+                                    close_menu = true;
+                                }
+                                if ui.button("⌖ Snap Far-Left (x=16)").clicked() {
+                                    reset_to_x = Some(16.0);
+                                    close_menu = true;
+                                }
+                                if ui.button("⌖ Snap Center-Left (x=180)").clicked() {
+                                    reset_to_x = Some(180.0);
+                                    close_menu = true;
+                                }
+                                ui.separator();
+                                ui.label(RichText::new("Width Preset:").color(theme.secondary).size(10.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(lbl, w_val) in &[
+                                        ("460px", 460.0f32),
+                                        ("520px", 520.0),
+                                        ("580px", 580.0),
+                                        ("640px", 640.0),
+                                    ] {
+                                        let active = (gauge_w - w_val).abs() < 15.0;
+                                        if ui.selectable_label(active, lbl).clicked() {
+                                            set_width = Some(w_val);
+                                            close_menu = true;
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                if ui.checkbox(&mut self.config.show_model_quota, "Show AI Fuel Dial").changed() {
+                                    self.config.save();
+                                }
+                                if ui.button("◈ Bring Main Widget to Front").clicked() {
+                                    request_focus_main = true;
                                     close_menu = true;
                                 }
                             }
-                        });
-                        ui.separator();
-                        if ui.button("◈ Bring Main Widget to Front").clicked() {
-                            request_focus_main = true;
-                            close_menu = true;
                         }
+
+                        ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.button("× Hide Taskbar Gauges").clicked() {
+                            if active_target != "bar" {
+                                if ui.button("⚙ Cluster Layout").clicked() {
+                                    switch_target = Some("bar".to_string());
+                                }
+                            } else if ui.button("× Hide Bar").clicked() {
                                 toggle_hide = true;
                                 close_menu = true;
                             }
@@ -4066,6 +5109,23 @@ impl NetMonitorApp {
                         });
                     });
             });
+
+            if sync_graphs {
+                self.sync_graph_settings();
+            }
+
+            if trigger_reset_net {
+                self.stats.reset_stats();
+            }
+
+            if trigger_open_inspector {
+                self.inspector_ui.is_open = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+
+            if trigger_refresh_quota {
+                self.quota.refresh();
+            }
 
             if request_focus_main {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -4092,8 +5152,10 @@ impl NetMonitorApp {
                 self.config.save();
             }
 
-            if close_menu {
-                self.show_taskbar_context_menu = false;
+            if let Some(next_t) = switch_target {
+                self.taskbar_context_menu_target = Some(next_t);
+            } else if close_menu {
+                self.taskbar_context_menu_target = None;
             }
         }
 
