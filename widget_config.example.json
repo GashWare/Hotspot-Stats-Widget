@@ -12,6 +12,8 @@
   "show_clients": true,
   "show_model_quota": true,
   "show_rgb": true,
+  "show_brightness": true,
+  "show_temps": true,
   "show_hotspot_controls": true,
   "show_cpu": true,
   "show_ram": true,
@@ -68,6 +70,7 @@
   "taskbar_gauge_width": 520.0,
   "menu_show_delay_ms": 250,
   "screen_dim_percent": 0,
+  "screen_brightness_pct": 80,
   "auto_clean_ram_interval_enabled": false,
   "auto_clean_ram_interval_mins": 15,
   "auto_clean_ram_threshold_enabled": false,
@@ -76,5 +79,7 @@
   "hotspot_no_timeout": true,
   "hotspot_max_throughput": true,
   "taskbar_fuel_model": "gemini",
-  "taskbar_fuel_mode": "lowest"
+  "taskbar_fuel_mode": "lowest",
+  "show_taskbar_temps": true,
+  "temp_unit_fahrenheit": false
 }

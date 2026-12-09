@@ -23,8 +23,11 @@ pub struct FluidGraph {
     pub fluid: bool,
     pub interval_ms: u64,
     pub last_push: Instant,
+    pub last_render: Instant,
     pub current_percent: f32,
     pub target_percent: f32,
+    pub current_dl_pct: f32,
+    pub current_ul_pct: f32,
     pub peak_percent: f32,
     pub peak_time: Instant,
     pub peak_val_dl: f32,
@@ -55,8 +58,11 @@ impl FluidGraph {
             fluid,
             interval_ms: interval_ms.max(50),
             last_push: Instant::now(),
+            last_render: Instant::now(),
             current_percent: 0.0,
             target_percent: 0.0,
+            current_dl_pct: 0.0,
+            current_ul_pct: 0.0,
             peak_percent: 0.0,
             peak_time: Instant::now(),
             peak_val_dl: 1024.0 * 1024.0,
@@ -126,6 +132,9 @@ impl FluidGraph {
         painter.rect_stroke(rect, 2.0, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
 
         self.anim_t = (ui.input(|i| i.time) % 3600.0) as f32;
+        let dt = self.last_render.elapsed().as_secs_f32().clamp(0.001, 0.1);
+        self.last_render = Instant::now();
+        self.step_smoothing(dt);
 
         if self.style == "dash" {
             if !(crate::skins::has_skin(&theme.id) && self.render_skin(&painter, rect, theme)) {
@@ -137,6 +146,40 @@ impl FluidGraph {
             self.render_lines(&painter, rect, theme);
         }
         response
+    }
+
+    fn step_smoothing(&mut self, dt: f32) {
+        let alpha = if self.fluid {
+            let tau = (self.interval_ms as f32 / 1000.0).clamp(0.08, 0.75) * 0.45;
+            1.0 - (-dt / tau).exp()
+        } else {
+            1.0
+        };
+
+        // Single-metric smoothing
+        let diff = self.target_percent - self.current_percent;
+        if diff.abs() < 0.05 || !self.fluid {
+            self.current_percent = self.target_percent;
+        } else {
+            self.current_percent += diff * alpha;
+        }
+
+        // Dual-metric (Network DL / UL) smoothing
+        if self.history.len() >= 2 && self.max_val.is_none() {
+            let dl_val = self.history[0].back().copied().unwrap_or(0.0);
+            let ul_val = self.history[1].back().copied().unwrap_or(0.0);
+            let target_dl = (dl_val / self.peak_val_dl.max(1024.0 * 1024.0) * 100.0).clamp(0.0, 100.0);
+            let target_ul = (ul_val / self.peak_val_ul.max(512.0 * 1024.0) * 100.0).clamp(0.0, 100.0);
+            if !self.fluid {
+                self.current_dl_pct = target_dl;
+                self.current_ul_pct = target_ul;
+            } else {
+                let d_dl = target_dl - self.current_dl_pct;
+                let d_ul = target_ul - self.current_ul_pct;
+                self.current_dl_pct = if d_dl.abs() < 0.05 { target_dl } else { self.current_dl_pct + d_dl * alpha };
+                self.current_ul_pct = if d_ul.abs() < 0.05 { target_ul } else { self.current_ul_pct + d_ul * alpha };
+            }
+        }
     }
 
     /// Theme-specific layout (see skins.rs). Returns false if the theme has no skin.
@@ -153,8 +196,8 @@ impl FluidGraph {
             let ul_val = self.history[1].back().copied().unwrap_or(0.0);
             let pk_dl = self.peak_val_dl.max(1024.0 * 1024.0);
             let pk_ul = self.peak_val_ul.max(512.0 * 1024.0);
-            let dl_pct = (dl_val / pk_dl * 100.0).clamp(0.0, 100.0);
-            let ul_pct = (ul_val / pk_ul * 100.0).clamp(0.0, 100.0);
+            let dl_pct = self.current_dl_pct;
+            let ul_pct = self.current_ul_pct;
             let half = (rect.height() - 2.0) / 2.0;
             let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), half));
             let bot = Rect::from_min_size(pos2(rect.left(), rect.top() + half + 2.0), Vec2::new(rect.width(), half));
@@ -176,14 +219,6 @@ impl FluidGraph {
             return crate::skins::draw(&p2, &b2, theme);
         }
 
-        if self.fluid {
-            let diff = self.target_percent - self.current_percent;
-            if diff.abs() > 0.15 {
-                self.current_percent += diff * 0.22;
-            }
-        } else {
-            self.current_percent = self.target_percent;
-        }
         let max_v = self.max_val.unwrap_or(100.0).max(1.0);
         let band = crate::skins::Band {
             rect,
@@ -215,16 +250,7 @@ impl FluidGraph {
             return;
         }
 
-        // Single metric: CPU / RAM / Swap / Disk
-        if self.fluid {
-            let diff = self.target_percent - self.current_percent;
-            if diff.abs() > 0.15 {
-                self.current_percent += diff * 0.22;
-            }
-        } else {
-            self.current_percent = self.target_percent;
-        }
-
+        // Single metric: CPU / RAM / Swap / Disk (smoothed in step_smoothing)
         let is_compact = h < 46.0;
 
         // Top Status & Digital Readout Row
@@ -351,8 +377,8 @@ impl FluidGraph {
         let dl_val = self.history[0].back().copied().unwrap_or(0.0);
         let ul_val = self.history[1].back().copied().unwrap_or(0.0);
 
-        let dl_pct = (dl_val / self.peak_val_dl.max(1024.0 * 1024.0) * 100.0).clamp(0.0, 100.0);
-        let ul_pct = (ul_val / self.peak_val_ul.max(512.0 * 1024.0) * 100.0).clamp(0.0, 100.0);
+        let dl_pct = self.current_dl_pct;
+        let ul_pct = self.current_ul_pct;
 
         let half_h = (h - 6.0) / 2.0;
         let seg_count = if w > 360.0 { 28 } else { 22 };
@@ -501,15 +527,6 @@ impl FluidGraph {
 
         let block_w = (total_w - ((cols + 1) as f32 * spacing)) / cols as f32;
         let block_h = (total_h - ((rows + 1) as f32 * spacing)) / rows as f32;
-
-        if self.fluid {
-            let diff = self.target_percent - self.current_percent;
-            if diff.abs() > 0.3 {
-                self.current_percent += diff * 0.22;
-            }
-        } else {
-            self.current_percent = self.target_percent;
-        }
 
         let total_blocks = cols * rows;
         let lit_count = ((self.current_percent / 100.0) * total_blocks as f32).round() as usize;

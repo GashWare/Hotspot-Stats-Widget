@@ -43,9 +43,11 @@
 
 ### 2. 📊 Hardware & System Telemetry
 - **CPU & RAM**: Real-time load percentage, clock frequency (GHz), core counts, package temperatures, and top consumer processes.
+- **CPU & GPU Temperature Gauges**: Dedicated thermal module (`temps`) and taskbar dials (`CPU°` / `GPU°`) with 6 theme-matched gauge styles, live `°C`/`°F` unit switching, and automatic Windows thermal zone / `nvidia-smi` / `sysinfo` sensor fallback.
 - **Automated Memory Optimizer**: Built-in `Clean Working Set RAM` engine that safely trims unused process working sets on-demand, on a scheduled interval (e.g., every 15m), or automatically when RAM crosses a threshold (e.g., $\ge 80\%$).
 - **GPU & Dedicated VRAM**: Direct 3D engine utilization percentage, GPU temperatures, and dedicated video RAM tracking with hardware OpenGL acceleration.
 - **SWAP & Storage**: Page file memory monitoring, disk capacity, and real-time system uptime counter.
+- **True Dynamic Polling & 60 FPS Fluidity**: Backend telemetry (`StatsCollector`) dynamically scales to your chosen interval (`100ms` / `250ms` / `500ms` / `1000ms`) with frame-rate-independent exponential smoothing across all line, block, dash, dual-metric network, and taskbar gauges.
 
 ### 3. 📡 Network Throughput & Packet Inspector
 - **Throughput Metrics**: Live Download and Upload speeds with fluid animated graphs, peak hold indicators, and session data counters.
@@ -71,10 +73,14 @@
 - **Full RGB Aura Studio & Smooth Brightness Slider**: Continuous `0–100%` brightness slider (inside the main RGB card, right-click menu, and Studio), 10 one-click quick preset chips, 12 pro presets, independent 8-zone color pickers (4 Keyboard Zones + 4 Lightbar Segments with G513 L→R flip support), speed, direction, and Awake/Boot/Sleep/Shutdown power-zone matrix.
 - **Modular Widget**: Toggle on/off from **Visible Graphs & Modules**, **Settings**, or by right-clicking any empty space on the main widget bar.
 
-### 7. 📌 Unified Taskbar Instrument Cluster
+### 7. ☀️ Dual Screen & RGB Brightness Bar Sliders
+- **Toggleable Brightness Module (`brightness`)**: Dedicated, show/hide bar widget on the main desktop dashboard with quick-drag sliders for both **Screen Backlight** and **RGB LED** brightness.
+- **Darker Than Dark Screen Dimming**: Single continuous Screen slider spans hardware WMI backlight (`0%` to `100%`) seamlessly down into **Darker Than Dark** (`-1%` to `-90%`) software overlay dimming for ultra-low-light night comfort.
+
+### 8. 📌 Unified Taskbar Instrument Cluster
 - An independent, always-on-top stadium-pill cockpit binnacle (physically region-clipped with Win32 `CreateRoundRectRgn` for crisp rounded edges with zero boxy corners) docked directly above the Windows taskbar.
-- **7 Fluid 240° Circular Dials**: Smoothly damped ~45–60 FPS analog needles with backlit phosphor glow, machined bezels, and floating digital readouts for **CPU**, **RAM**, **GPU**, **VRAM**, **DL**, **UL**, and **FUEL** (with inverted low-fuel reserve warning on the left).
-- **Per-Gauge Right-Click Menus**: Right-clicking any individual dial in the taskbar cluster opens a dedicated menu for that exact gauge — including **Model Group** (`Gemini`, `Claude / GPT`, `All Models`) and **Gauge Metric** (`Lowest`, `Highest`, `Average`, `5h Sprint`, `Weekly`) on the `FUEL` dial, RAM purging & auto-clean on `RAM`, and traffic controls on `DL`/`UL`.
+- **Fluid 240° Circular Dials**: Smoothly damped ~60 FPS analog needles with backlit phosphor glow, machined bezels, and floating digital readouts for **CPU**, **RAM**, **GPU**, **VRAM**, **DL**, **UL**, **FUEL** (with inverted low-fuel reserve warning on the left), plus optional **CPU°** and **GPU°** thermal dials.
+- **Per-Gauge Right-Click Menus**: Right-clicking any individual dial in the taskbar cluster opens a dedicated menu for that exact gauge — including **Model Group** (`Gemini`, `Claude / GPT`, `All Models`) and **Gauge Metric** (`Lowest`, `Highest`, `Average`, `5h Sprint`, `Weekly`) on the `FUEL` dial, `°C`/`°F` and visibility on `CPU°`/`GPU°`, RAM purging & auto-clean on `RAM`, and traffic controls on `DL`/`UL`.
 - **Per-Widget & Empty-Space Menus**: Right-clicking any module or graph on the main widget shows only options specific to that widget, while right-clicking empty space opens a direct **Show / Hide Widgets** toggle menu.
 
 ---

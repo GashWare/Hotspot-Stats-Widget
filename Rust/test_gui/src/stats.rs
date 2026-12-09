@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 pub struct SystemStatsData {
     pub cpu_percent: f32,
     pub cpu_temp: String,
+    pub cpu_temp_c: f32,
     pub cpu_freq_ghz: f32,
     pub cpu_cores: usize,
     pub cpu_model: String,
@@ -22,6 +24,7 @@ pub struct SystemStatsData {
     pub gpu_percent: f32,
     pub gpu_name: String,
     pub gpu_temp: String,
+    pub gpu_temp_c: f32,
     pub vram_percent: f32,
     pub vram_used_gb: f32,
     pub vram_total_gb: f32,
@@ -48,6 +51,7 @@ pub struct StatsCollector {
     pub hotspot_only: Arc<Mutex<bool>>,
     pub hotspot_iface_name: Arc<Mutex<String>>,
     pub reset_flag: Arc<Mutex<bool>>,
+    pub poll_interval_ms: Arc<AtomicU64>,
 }
 
 impl StatsCollector {
@@ -56,11 +60,14 @@ impl StatsCollector {
         let hotspot_only = Arc::new(Mutex::new(false));
         let hotspot_iface_name = Arc::new(Mutex::new(String::new()));
         let reset_flag = Arc::new(Mutex::new(false));
+        let poll_interval_ms = Arc::new(AtomicU64::new(250));
 
         let data_clone = Arc::clone(&data);
         let hotspot_only_clone = Arc::clone(&hotspot_only);
         let iface_clone = Arc::clone(&hotspot_iface_name);
         let reset_clone = Arc::clone(&reset_flag);
+        let poll_clone = Arc::clone(&poll_interval_ms);
+        let gpu_poll_clone = Arc::clone(&poll_interval_ms);
 
         let gpu_shared = Arc::new(Mutex::new(GpuStatsData::default()));
         let gpu_thread_clone = Arc::clone(&gpu_shared);
@@ -70,11 +77,48 @@ impl StatsCollector {
             loop {
                 let stats = Self::query_gpu_stats();
                 *gpu_thread_clone.lock().unwrap() = stats;
-                thread::sleep(Duration::from_millis(500));
+                let gpu_sleep = gpu_poll_clone.load(Ordering::Relaxed).clamp(250, 1500);
+                thread::sleep(Duration::from_millis(gpu_sleep));
+            }
+        });
+
+        let cpu_temp_shared = Arc::new(Mutex::new(0.0f32));
+        let cpu_temp_thread_clone = Arc::clone(&cpu_temp_shared);
+
+        // Dedicated CPU thermal sampler thread (sysinfo Components + Windows ThermalZoneInformation fallback)
+        thread::spawn(move || {
+            let mut comps = sysinfo::Components::new_with_refreshed_list();
+            loop {
+                comps.refresh(false);
+                let mut temp_c = 0.0f32;
+                for c in &comps {
+                    let lbl = c.label().to_lowercase();
+                    if let Some(t) = c.temperature() {
+                        if t > 5.0 && t < 125.0 {
+                            if lbl.contains("cpu") || lbl.contains("tctl") || lbl.contains("tdie") || lbl.contains("package") || lbl.contains("core") {
+                                temp_c = t;
+                                break;
+                            }
+                            if temp_c == 0.0 {
+                                temp_c = t;
+                            }
+                        }
+                    }
+                }
+                if temp_c <= 0.0 {
+                    if let Some(w_temp) = Self::query_cpu_temp_fallback() {
+                        temp_c = w_temp;
+                    }
+                }
+                if temp_c > 0.0 {
+                    *cpu_temp_thread_clone.lock().unwrap() = temp_c;
+                }
+                thread::sleep(Duration::from_millis(1500));
             }
         });
 
         let gpu_reader_clone = Arc::clone(&gpu_shared);
+        let cpu_temp_reader_clone = Arc::clone(&cpu_temp_shared);
 
         thread::spawn(move || {
             let mut sys = System::new_with_specifics(
@@ -93,7 +137,8 @@ impl StatsCollector {
             let mut total_accum_dl: u64 = 0;
             let mut total_accum_ul: u64 = 0;
 
-            let mut tick_counter = 0usize;
+            let mut last_proc_scan = Instant::now() - Duration::from_secs(10);
+            let mut last_net_list_refresh = Instant::now() - Duration::from_secs(10);
             let mut cached_cpu_model = String::new();
             let mut cached_top_cpu = "-".to_string();
             let mut cached_top_ram = "-".to_string();
@@ -147,7 +192,11 @@ impl StatsCollector {
 
                 sys.refresh_cpu_usage();
                 sys.refresh_memory();
-                networks.refresh(tick_counter % 10 == 0);
+                let refresh_net_list = last_net_list_refresh.elapsed() >= Duration::from_secs(5);
+                if refresh_net_list {
+                    last_net_list_refresh = Instant::now();
+                }
+                networks.refresh(refresh_net_list);
 
                 // CPU
                 let cpu_pct = sys.global_cpu_usage();
@@ -163,9 +212,9 @@ impl StatsCollector {
                 let swap_used = sys.used_swap() as f32 / (1024.0 * 1024.0 * 1024.0);
                 let swap_pct = if swap_total > 0.0 { (swap_used / swap_total) * 100.0 } else { 0.0 };
 
-                // Process & Disk scanning every ~6 ticks (~3.0s) with minimal CPU+RAM specifics only
-                tick_counter += 1;
-                if tick_counter % 6 == 0 {
+                // Process & Disk scanning every ~3.0s regardless of fast graph polling rate
+                if last_proc_scan.elapsed() >= Duration::from_secs(3) {
+                    last_proc_scan = Instant::now();
                     sys.refresh_processes_specifics(
                         sysinfo::ProcessesToUpdate::All,
                         true,
@@ -250,11 +299,15 @@ impl StatsCollector {
 
                 let uptime = System::uptime();
                 let gpu_stats = gpu_reader_clone.lock().unwrap().clone();
+                let cpu_temp_c = *cpu_temp_reader_clone.lock().unwrap();
+                let gpu_temp_c = gpu_stats.gpu_temp.trim().parse::<f32>().unwrap_or(0.0);
 
                 // Update shared data
                 {
                     let mut d = data_clone.lock().unwrap();
                     d.cpu_percent = cpu_pct;
+                    d.cpu_temp_c = cpu_temp_c;
+                    d.cpu_temp = if cpu_temp_c > 0.0 { format!("{:.0}", cpu_temp_c) } else { String::new() };
                     d.cpu_freq_ghz = cpu_freq;
                     d.cpu_cores = cpu_cores;
                     d.cpu_model = cached_cpu_model.clone();
@@ -268,6 +321,7 @@ impl StatsCollector {
                     d.gpu_percent = gpu_stats.gpu_percent;
                     d.gpu_name = gpu_stats.gpu_name;
                     d.gpu_temp = gpu_stats.gpu_temp;
+                    d.gpu_temp_c = gpu_temp_c;
                     d.vram_percent = gpu_stats.vram_percent;
                     d.vram_used_gb = gpu_stats.vram_used_gb;
                     d.vram_total_gb = gpu_stats.vram_total_gb;
@@ -289,7 +343,8 @@ impl StatsCollector {
                     d.net_total_ul = total_accum_ul;
                 }
 
-                thread::sleep(Duration::from_millis(500));
+                let sleep_ms = poll_clone.load(Ordering::Relaxed).clamp(80, 1000);
+                thread::sleep(Duration::from_millis(sleep_ms));
             }
         });
 
@@ -298,7 +353,12 @@ impl StatsCollector {
             hotspot_only,
             hotspot_iface_name,
             reset_flag,
+            poll_interval_ms,
         }
+    }
+
+    pub fn set_poll_interval_ms(&self, ms: u64) {
+        self.poll_interval_ms.store(ms.clamp(80, 1000), Ordering::Relaxed);
     }
 
     pub fn get(&self) -> SystemStatsData {
@@ -315,6 +375,38 @@ impl StatsCollector {
 
     pub fn reset_stats(&self) {
         *self.reset_flag.lock().unwrap() = true;
+    }
+
+    fn query_cpu_temp_fallback() -> Option<f32> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let out = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-CimInstance -Namespace root/CIMV2 -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Temperature | Measure-Object -Maximum).Maximum",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if let Ok(kelvin) = s.parse::<f32>() {
+                    let c = kelvin - 273.15;
+                    if c > 5.0 && c < 125.0 {
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
     }
 
     fn query_gpu_stats() -> GpuStatsData {

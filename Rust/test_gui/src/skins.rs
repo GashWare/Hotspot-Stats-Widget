@@ -1563,3 +1563,381 @@ fn draw_classic_fuel_gauge(
     );
 }
 
+// ---------------------------------------------------------------- CPU & GPU Thermal Gauges (Coolant / Oil Temp)
+
+fn temp_to_frac(temp_c: f32) -> f32 {
+    // 30°C = Cold (0.0), 100°C = Overheat Redline (1.0)
+    ((temp_c - 30.0) / 70.0).clamp(0.0, 1.0)
+}
+
+fn format_temp(temp_c: f32, fahrenheit: bool) -> String {
+    if temp_c <= 1.0 {
+        return "--".to_string();
+    }
+    if fahrenheit {
+        format!("{:.0}°F", temp_c * 9.0 / 5.0 + 32.0)
+    } else {
+        format!("{:.0}°C", temp_c)
+    }
+}
+
+fn temp_zone_col(temp_c: f32, th: &ThemePalette, t: f32) -> Color32 {
+    if temp_c >= 85.0 {
+        if ((t * 4.0) as i32) % 2 == 0 { th.redline } else { th.warning }
+    } else if temp_c >= 70.0 {
+        th.warning
+    } else {
+        th.primary
+    }
+}
+
+pub fn draw_temp_gauge(
+    p: &Painter,
+    rect: Rect,
+    cpu_temp_c: f32,
+    gpu_temp_c: f32,
+    fahrenheit: bool,
+    th: &ThemePalette,
+    t: f32,
+    style: &str,
+) {
+    let (w, h) = (rect.width(), rect.height());
+    if w < 60.0 || h < 20.0 {
+        return;
+    }
+
+    let any_hot = cpu_temp_c >= 85.0 || gpu_temp_c >= 85.0;
+    let header_y = rect.top() + 1.0;
+    let hdr_col = if any_hot {
+        if ((t * 4.0) as i32) % 2 == 0 { th.redline } else { th.warning }
+    } else {
+        th.primary
+    };
+    let title = if any_hot {
+        "THERMAL [HIGH TEMP]"
+    } else {
+        "CPU / GPU THERMALS"
+    };
+    p.text(pos2(rect.left() + 4.0, header_y), Align2::LEFT_TOP, title, FontId::monospace(9.5), hdr_col);
+
+    let unit_str = if fahrenheit { "°F SCALE" } else { "°C SCALE" };
+    p.text(pos2(rect.right() - 4.0, header_y), Align2::RIGHT_TOP, unit_str, FontId::monospace(8.0), th.text_dim);
+
+    let body_top = header_y + 13.0;
+    let body_rect = Rect::from_min_max(pos2(rect.left() + 2.0, body_top), pos2(rect.right() - 2.0, rect.bottom() - 2.0));
+    if body_rect.height() < 12.0 {
+        return;
+    }
+
+    let gap = 6.0;
+    let half_w = (body_rect.width() - gap) * 0.5;
+    let left_r = Rect::from_min_size(body_rect.min, Vec2::new(half_w, body_rect.height()));
+    let right_r = Rect::from_min_size(pos2(body_rect.left() + half_w + gap, body_rect.top()), Vec2::new(half_w, body_rect.height()));
+
+    match style {
+        "twin_dial" => {
+            draw_temp_dial(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+            draw_temp_dial(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+        }
+        "digital_bar" => {
+            draw_temp_segmented_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, true);
+            draw_temp_segmented_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, true);
+        }
+        "thermometer" => {
+            draw_temp_thermometer(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+            draw_temp_thermometer(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+        }
+        "arc_rings" => {
+            draw_temp_ring(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+            draw_temp_ring(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+        }
+        "hud_telemetry" => {
+            draw_temp_hud(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+            draw_temp_hud(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+        }
+        _ => {
+            // "dash" — automatically adapts to the active NetMonitor theme
+            match th.id.as_str() {
+                "ferrari_dash" => {
+                    draw_temp_dial(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+                    draw_temp_dial(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+                }
+                "corvette_red" => {
+                    draw_temp_segmented_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, true);
+                    draw_temp_segmented_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, true);
+                }
+                "nissan_300zx" | "vfd_green" => {
+                    draw_temp_segmented_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, false);
+                    draw_temp_segmented_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, false);
+                }
+                "hackers" | "matrix" => {
+                    draw_temp_hud(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+                    draw_temp_hud(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+                }
+                _ => {
+                    draw_temp_classic_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
+                    draw_temp_classic_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
+                }
+            }
+        }
+    }
+}
+
+/// Ferrari / Analog Coolant & Oil Temp Dial (C .. H with red overheat zone on RIGHT >= 82°C)
+fn draw_temp_dial(p: &Painter, r: Rect, label: &str, temp_c: f32, fahr: bool, th: &ThemePalette, t: f32) {
+    let (w, h) = (r.width(), r.height());
+    let frac = temp_to_frac(temp_c);
+    let hot = temp_c >= 85.0;
+    let rad = (h - 6.0).min(w * 0.34).clamp(10.0, 30.0);
+    let cx = r.left() + rad + 8.0;
+    let cy = r.bottom() - 2.0;
+
+    let ang = |f: f32| std::f32::consts::PI * (1.0 - f.clamp(0.0, 1.0));
+    let pt = |f: f32, rr: f32| {
+        let an = ang(f);
+        pos2(cx + rr * an.cos(), cy - rr * an.sin())
+    };
+    let arc_pts = |from: f32, to: f32, rr: f32| -> Vec<Pos2> {
+        let steps = 20;
+        (0..=steps).map(|k| pt(from + (to - from) * (k as f32 / steps as f32), rr)).collect()
+    };
+
+    // Track: 0..0.78 normal, 0.78..1.0 red overheat zone
+    p.add(PathShape::line(arc_pts(0.0, 0.78, rad), Stroke::new(2.5, a(th.secondary, 48))));
+    p.add(PathShape::line(arc_pts(0.78, 1.0, rad), Stroke::new(2.8, a(th.redline, 120))));
+
+    // Active sweep
+    let active_col = temp_zone_col(temp_c, th, t);
+    if frac > 0.01 {
+        p.add(PathShape::line(arc_pts(0.0, frac, rad), Stroke::new(2.8, active_col)));
+    }
+
+    // Ticks
+    for k in 0..=4 {
+        let f = k as f32 / 4.0;
+        let inner = if k % 2 == 0 { rad - 5.0 } else { rad - 3.0 };
+        let tcol = if k == 4 { th.redline } else { th.text_dim };
+        p.line_segment([pt(f, inner), pt(f, rad)], Stroke::new(1.0, a(tcol, 190)));
+    }
+
+    // C and H markers
+    p.text(pt(0.0, rad + 4.5), Align2::RIGHT_BOTTOM, "C", FontId::monospace(8.0), th.text_dim);
+    p.text(pt(1.0, rad + 4.5), Align2::LEFT_BOTTOM, "H", FontId::monospace(8.0), if hot { th.redline } else { th.text_dim });
+
+    // Needle + Hub
+    p.line_segment([pt(frac, 2.0), pt(frac, rad - 2.5)], Stroke::new(1.8, th.tertiary));
+    p.line_segment([pt(frac, rad - 5.0), pt(frac, rad - 1.5)], Stroke::new(1.8, Color32::WHITE));
+    p.circle_filled(pos2(cx, cy), 2.5, th.tertiary);
+
+    // Overheat warning LED when >= 85°C
+    if hot {
+        let lpos = pos2(cx + rad * 0.42, cy - rad * 0.58);
+        p.circle_filled(lpos, 4.0, a(active_col, 65));
+        p.circle_filled(lpos, 2.2, active_col);
+    }
+
+    // Right readout
+    let tx = r.right() - 2.0;
+    p.text(pos2(tx, r.top() + 1.0), Align2::RIGHT_TOP, label, FontId::monospace(8.5), th.text_dim);
+    let num_sz = (h * 0.36).clamp(12.0, 18.0);
+    p.text(pos2(tx, r.center().y), Align2::RIGHT_CENTER, format_temp(temp_c, fahr), FontId::monospace(num_sz), if hot { th.redline } else { th.text_bright });
+    let status = if temp_c <= 1.0 { "N/A" } else if hot { "HOT!" } else if temp_c >= 70.0 { "WARM" } else { "COOL" };
+    p.text(pos2(tx, r.bottom() - 1.0), Align2::RIGHT_BOTTOM, status, FontId::monospace(8.0), active_col);
+}
+
+/// Corvette / 300ZX / VFD Segmented Digital Thermal Bar (C ▪▪▪▪▪▪▪▪ H)
+fn draw_temp_segmented_bar(p: &Painter, r: Rect, label: &str, temp_c: f32, fahr: bool, th: &ThemePalette, t: f32, rounded: bool) {
+    let h = r.height();
+    let frac = temp_to_frac(temp_c);
+    let hot = temp_c >= 85.0;
+    let active_col = temp_zone_col(temp_c, th, t);
+
+    p.text(pos2(r.left() + 2.0, r.top() + 1.0), Align2::LEFT_TOP, label, FontId::monospace(8.5), th.text_dim);
+    let status = if temp_c <= 1.0 { "N/A" } else if hot { "OVERHEAT" } else if temp_c >= 70.0 { "WARM" } else { "NOMINAL" };
+    p.text(pos2(r.right() - 2.0, r.top() + 1.0), Align2::RIGHT_TOP, status, FontId::monospace(8.0), active_col);
+
+    let bar_bottom = r.bottom() - 3.0;
+    let bar_top = bar_bottom - (h * 0.38).clamp(8.0, 15.0);
+    let bar_left = r.left() + 13.0;
+    let bar_right = r.right() - 50.0;
+    let bar_w = (bar_right - bar_left).max(20.0);
+
+    p.text(pos2(bar_left - 3.0, (bar_top + bar_bottom) * 0.5), Align2::RIGHT_CENTER, "C", FontId::monospace(8.5), th.text_dim);
+    p.text(pos2(bar_right + 3.0, (bar_top + bar_bottom) * 0.5), Align2::LEFT_CENTER, "H", FontId::monospace(8.5), if hot { th.redline } else { th.text_dim });
+
+    let segs = 12usize;
+    let spacing = 1.8;
+    let seg_w = ((bar_w - (segs as f32 * spacing)) / segs as f32).max(2.0);
+    let lit = (frac * segs as f32).round() as usize;
+    let cr = if rounded { 1.2 } else { 0.0 };
+
+    for i in 0..segs {
+        let x1 = bar_left + i as f32 * (seg_w + spacing);
+        let sf = i as f32 / segs as f32;
+        let scol = if sf >= 0.78 { th.redline } else if sf >= 0.55 { th.warning } else { th.primary };
+        let sr = Rect::from_min_max(pos2(x1, bar_top), pos2(x1 + seg_w, bar_bottom));
+        if i < lit {
+            p.rect_filled(sr, cr, scol);
+        } else {
+            p.rect_filled(sr, cr, a(scol, 24));
+            if rounded {
+                p.rect_stroke(sr, cr, Stroke::new(0.5, a(scol, 48)), egui::StrokeKind::Inside);
+            }
+        }
+    }
+
+    let num_sz = (h * 0.38).clamp(12.0, 18.0);
+    p.text(pos2(r.right() - 2.0, (bar_top + bar_bottom) * 0.5), Align2::RIGHT_CENTER, format_temp(temp_c, fahr), FontId::monospace(num_sz), if hot { active_col } else { th.text_bright });
+}
+
+/// Twin Vertical Thermometers with bulb base & glowing liquid meniscus
+fn draw_temp_thermometer(p: &Painter, r: Rect, label: &str, temp_c: f32, fahr: bool, th: &ThemePalette, t: f32) {
+    let frac = temp_to_frac(temp_c);
+    let hot = temp_c >= 85.0;
+    let active_col = temp_zone_col(temp_c, th, t);
+    let h = r.height();
+
+    let bulb_r = (h * 0.14).clamp(4.0, 7.0);
+    let tube_w = (bulb_r * 1.15).clamp(5.0, 9.0);
+    let cx = r.left() + 14.0;
+    let bulb_cy = r.bottom() - bulb_r - 2.0;
+    let tube_top = r.top() + 3.0;
+    let tube_bot = bulb_cy - bulb_r * 0.4;
+    let tube = Rect::from_min_max(pos2(cx - tube_w * 0.5, tube_top), pos2(cx + tube_w * 0.5, tube_bot));
+
+    p.rect_filled(tube, 3.0, a(th.graph_bg, 220));
+    p.rect_stroke(tube, 3.0, Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
+    p.circle_filled(pos2(cx, bulb_cy), bulb_r, active_col);
+    p.circle_stroke(pos2(cx, bulb_cy), bulb_r, Stroke::new(1.0, th.border));
+
+    let fill_h = (tube.height() - 2.0) * frac;
+    if fill_h > 1.0 {
+        let fy = tube.bottom() - fill_h;
+        p.rect_filled(Rect::from_min_max(pos2(tube.left() + 1.2, fy), pos2(tube.right() - 1.2, tube.bottom())), 2.0, active_col);
+        p.line_segment([pos2(tube.left() + 1.5, fy), pos2(tube.right() - 1.5, fy)], Stroke::new(1.4, Color32::WHITE));
+    }
+
+    p.text(pos2(cx - tube_w * 0.5 - 3.0, tube_top), Align2::RIGHT_TOP, "H", FontId::monospace(7.0), if hot { th.redline } else { th.text_dim });
+    p.text(pos2(cx - tube_w * 0.5 - 3.0, bulb_cy), Align2::RIGHT_CENTER, "C", FontId::monospace(7.0), th.text_dim);
+
+    let tx = cx + bulb_r + 8.0;
+    p.text(pos2(tx, r.top() + 1.0), Align2::LEFT_TOP, label, FontId::monospace(8.5), th.text_dim);
+    let num_sz = (h * 0.42).clamp(13.0, 20.0);
+    p.text(pos2(tx, r.center().y), Align2::LEFT_CENTER, format_temp(temp_c, fahr), FontId::monospace(num_sz), if hot { active_col } else { th.text_bright });
+    let st = if temp_c <= 1.0 { "NO SENSOR" } else if hot { "OVERHEAT!" } else if temp_c >= 70.0 { "WARM LOAD" } else { "COOL & SAFE" };
+    p.text(pos2(tx, r.bottom() - 1.0), Align2::LEFT_BOTTOM, st, FontId::monospace(8.0), active_col);
+}
+
+/// Minimalist Thermal Progress Rings
+fn draw_temp_ring(p: &Painter, r: Rect, label: &str, temp_c: f32, fahr: bool, th: &ThemePalette, t: f32) {
+    let frac = temp_to_frac(temp_c);
+    let hot = temp_c >= 85.0;
+    let active_col = temp_zone_col(temp_c, th, t);
+    let h = r.height();
+    let rad = ((h - 6.0) * 0.5).min(r.width() * 0.24).clamp(10.0, 24.0);
+    let cx = r.left() + rad + 6.0;
+    let cy = r.center().y;
+
+    let rpt = |f: f32, rr: f32| {
+        let an = -std::f32::consts::FRAC_PI_2 + f.clamp(0.0, 1.0) * std::f32::consts::TAU;
+        pos2(cx + rr * an.cos(), cy + rr * an.sin())
+    };
+    p.circle_stroke(pos2(cx, cy), rad, Stroke::new(3.0, a(th.border, 120)));
+    if frac > 0.01 {
+        let steps = ((frac * 36.0) as usize).max(4);
+        let pts: Vec<Pos2> = (0..=steps).map(|k| rpt(frac * (k as f32 / steps as f32), rad)).collect();
+        p.add(PathShape::line(pts, Stroke::new(3.2, active_col)));
+    }
+    let inner_val = if temp_c <= 1.0 {
+        "--".to_string()
+    } else if fahr {
+        format!("{:.0}", temp_c * 9.0 / 5.0 + 32.0)
+    } else {
+        format!("{:.0}", temp_c)
+    };
+    p.text(pos2(cx, cy), Align2::CENTER_CENTER, inner_val, FontId::monospace((rad * 0.60).clamp(8.0, 13.0)), if hot { active_col } else { th.text_bright });
+
+    let tx = cx + rad + 8.0;
+    p.text(pos2(tx, r.top() + 2.0), Align2::LEFT_TOP, label, FontId::monospace(8.5), th.text_dim);
+    p.text(pos2(tx, r.center().y), Align2::LEFT_CENTER, format_temp(temp_c, fahr), FontId::monospace(11.0), if hot { active_col } else { th.text_bright });
+    let st = if temp_c <= 1.0 { "N/A" } else if hot { "HIGH TEMP" } else if temp_c >= 70.0 { "WARM" } else { "OPTIMAL" };
+    p.text(pos2(tx, r.bottom() - 2.0), Align2::LEFT_BOTTOM, st, FontId::monospace(8.0), active_col);
+}
+
+/// Avionics / Matrix / Hackers Thermal HUD
+fn draw_temp_hud(p: &Painter, r: Rect, label: &str, temp_c: f32, fahr: bool, th: &ThemePalette, t: f32) {
+    let frac = temp_to_frac(temp_c);
+    let hot = temp_c >= 85.0;
+    let active_col = temp_zone_col(temp_c, th, t);
+
+    let br = 5.0;
+    let st = Stroke::new(1.0, a(if hot { th.redline } else { th.primary }, 165));
+    p.line_segment([r.left_top(), pos2(r.left() + br, r.top())], st);
+    p.line_segment([r.left_top(), pos2(r.left(), r.top() + br)], st);
+    p.line_segment([r.right_top(), pos2(r.right() - br, r.top())], st);
+    p.line_segment([r.right_top(), pos2(r.right(), r.top() + br)], st);
+    p.line_segment([r.left_bottom(), pos2(r.left() + br, r.bottom())], st);
+    p.line_segment([r.left_bottom(), pos2(r.left(), r.bottom() - br)], st);
+    p.line_segment([r.right_bottom(), pos2(r.right() - br, r.bottom())], st);
+    p.line_segment([r.right_bottom(), pos2(r.right(), r.bottom() - br)], st);
+
+    p.text(pos2(r.left() + 5.0, r.top() + 2.0), Align2::LEFT_TOP, label, FontId::monospace(8.0), th.text_dim);
+    p.text(pos2(r.right() - 5.0, r.top() + 1.0), Align2::RIGHT_TOP, format_temp(temp_c, fahr), FontId::monospace(10.5), if hot { active_col } else { th.text_bright });
+
+    let bl = r.left() + 6.0;
+    let br_x = r.right() - 6.0;
+    let bw = (br_x - bl).max(16.0);
+    let bcy = r.center().y + 1.0;
+    let brect = Rect::from_min_max(pos2(bl, bcy - 3.5), pos2(br_x, bcy + 3.5));
+    p.rect_filled(brect, 1.0, a(th.graph_bg, 220));
+    p.rect_stroke(brect, 1.0, Stroke::new(0.8, a(th.border, 140)), egui::StrokeKind::Inside);
+
+    // Overheat zone on right (>= 85°C = 0.785)
+    let hot_x = bl + bw * 0.785;
+    p.rect_filled(Rect::from_min_max(pos2(hot_x, brect.top() + 1.0), pos2(br_x - 1.0, brect.bottom() - 1.0)), 0.0, a(th.redline, 60));
+    p.line_segment([pos2(hot_x, brect.top() - 2.0), pos2(hot_x, brect.bottom() + 2.0)], Stroke::new(1.0, a(th.redline, 185)));
+
+    let cur_x = bl + bw * frac;
+    if cur_x > bl + 1.5 {
+        p.rect_filled(Rect::from_min_max(pos2(bl + 1.0, brect.top() + 1.5), pos2(cur_x, brect.bottom() - 1.5)), 0.5, a(active_col, 220));
+    }
+    p.line_segment([pos2(cur_x, brect.top() - 3.0), pos2(cur_x, brect.bottom() + 3.0)], Stroke::new(1.5, Color32::WHITE));
+
+    p.text(pos2(r.left() + 5.0, r.bottom() - 2.0), Align2::LEFT_BOTTOM, "30°", FontId::monospace(7.5), th.text_dim);
+    let right_lbl = if hot { "OVERHEAT" } else { "100°" };
+    p.text(pos2(r.right() - 5.0, r.bottom() - 2.0), Align2::RIGHT_BOTTOM, right_lbl, FontId::monospace(7.5), if hot { th.redline } else { th.text_dim });
+}
+
+/// Classic / Cyberpunk / Retro Amber Illuminated Thermal Chamber
+fn draw_temp_classic_bar(p: &Painter, r: Rect, label: &str, temp_c: f32, fahr: bool, th: &ThemePalette, t: f32) {
+    let h = r.height();
+    let frac = temp_to_frac(temp_c);
+    let hot = temp_c >= 85.0;
+    let active_col = temp_zone_col(temp_c, th, t);
+
+    p.text(pos2(r.left() + 2.0, r.top() + 1.0), Align2::LEFT_TOP, label, FontId::monospace(8.5), th.text_dim);
+    p.text(pos2(r.right() - 2.0, r.top() + 1.0), Align2::RIGHT_TOP, if hot { "HOT" } else if temp_c >= 70.0 { "WARM" } else { "COOL" }, FontId::monospace(8.0), active_col);
+
+    let bar_bottom = r.bottom() - 3.0;
+    let bar_top = bar_bottom - (h * 0.38).clamp(8.0, 15.0);
+    let bar_left = r.left() + 13.0;
+    let bar_right = r.right() - 50.0;
+    let bar_w = (bar_right - bar_left).max(20.0);
+
+    p.text(pos2(bar_left - 3.0, (bar_top + bar_bottom) * 0.5), Align2::RIGHT_CENTER, "C", FontId::monospace(8.5), th.text_dim);
+    p.text(pos2(bar_right + 3.0, (bar_top + bar_bottom) * 0.5), Align2::LEFT_CENTER, "H", FontId::monospace(8.5), if hot { th.redline } else { th.text_dim });
+
+    let chamber = Rect::from_min_max(pos2(bar_left, bar_top), pos2(bar_right, bar_bottom));
+    p.rect_filled(chamber, 2.0, a(th.card_bg, 185));
+    p.rect_stroke(chamber, 2.0, Stroke::new(1.0, a(th.border, 130)), egui::StrokeKind::Inside);
+
+    let fill_w = bar_w * frac;
+    if fill_w > 1.0 {
+        let fr = Rect::from_min_max(pos2(bar_left + 1.0, bar_top + 1.0), pos2(bar_left + fill_w - 1.0, bar_bottom - 1.0));
+        p.rect_filled(fr, 1.5, active_col);
+    }
+
+    let num_sz = (h * 0.38).clamp(12.0, 18.0);
+    p.text(pos2(r.right() - 2.0, (bar_top + bar_bottom) * 0.5), Align2::RIGHT_CENTER, format_temp(temp_c, fahr), FontId::monospace(num_sz), if hot { active_col } else { th.text_bright });
+}
+

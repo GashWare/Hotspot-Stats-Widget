@@ -236,6 +236,10 @@ pub struct WidgetConfig {
     #[serde(default = "default_true")]
     pub show_rgb: bool,
     #[serde(default = "default_true")]
+    pub show_brightness: bool,
+    #[serde(default = "default_true")]
+    pub show_temps: bool,
+    #[serde(default = "default_true")]
     pub show_hotspot_controls: bool,
     #[serde(default)]
     pub rgb: crate::rgb::RgbSettings,
@@ -245,6 +249,8 @@ pub struct WidgetConfig {
     pub net_graph_style: String,
     #[serde(default = "default_dash_style")]
     pub quota_graph_style: String,
+    #[serde(default = "default_dash_style")]
+    pub temp_graph_style: String,
     pub cpu_graph_style: String,
     pub ram_graph_style: String,
     pub gpu_graph_style: String,
@@ -277,6 +283,8 @@ pub struct WidgetConfig {
     pub menu_show_delay_ms: u32,
     #[serde(default)]
     pub screen_dim_percent: u8,
+    #[serde(default = "default_screen_brightness")]
+    pub screen_brightness_pct: i16,
     #[serde(default)]
     pub auto_clean_ram_interval_enabled: bool,
     #[serde(default = "default_ram_clean_interval_mins")]
@@ -295,6 +303,10 @@ pub struct WidgetConfig {
     pub taskbar_fuel_model: String,
     #[serde(default = "default_fuel_mode")]
     pub taskbar_fuel_mode: String,
+    #[serde(default = "default_true")]
+    pub show_taskbar_temps: bool,
+    #[serde(default)]
+    pub temp_unit_fahrenheit: bool,
 }
 
 fn default_fuel_model() -> String {
@@ -311,6 +323,10 @@ fn default_hotspot_band() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_screen_brightness() -> i16 {
+    80
 }
 
 fn default_dash_style() -> String {
@@ -336,10 +352,12 @@ impl Default for WidgetConfig {
         heights.insert("bluetooth".to_string(), 90.0);
         heights.insert("quota".to_string(), 62.0);
         heights.insert("rgb".to_string(), 96.0);
+        heights.insert("brightness".to_string(), 68.0);
         heights.insert("cpu".to_string(), 56.0);
         heights.insert("ram".to_string(), 56.0);
         heights.insert("gpu".to_string(), 56.0);
         heights.insert("vram".to_string(), 56.0);
+        heights.insert("temps".to_string(), 62.0);
         heights.insert("swap".to_string(), 56.0);
         heights.insert("disk".to_string(), 56.0);
 
@@ -363,6 +381,8 @@ impl Default for WidgetConfig {
             show_clients: true,
             show_model_quota: true,
             show_rgb: true,
+            show_brightness: true,
+            show_temps: true,
             show_hotspot_controls: true,
             rgb: crate::rgb::RgbSettings::default(),
             module_order: vec![
@@ -370,10 +390,12 @@ impl Default for WidgetConfig {
                 "bluetooth".to_string(),
                 "quota".to_string(),
                 "rgb".to_string(),
+                "brightness".to_string(),
                 "cpu".to_string(),
                 "ram".to_string(),
                 "gpu".to_string(),
                 "vram".to_string(),
+                "temps".to_string(),
                 "swap".to_string(),
                 "disk".to_string(),
             ],
@@ -381,6 +403,7 @@ impl Default for WidgetConfig {
             theme: "cyberpunk".to_string(),
             net_graph_style: "line".to_string(),
             quota_graph_style: "dash".to_string(),
+            temp_graph_style: "dash".to_string(),
             cpu_graph_style: "line".to_string(),
             ram_graph_style: "line".to_string(),
             gpu_graph_style: "line".to_string(),
@@ -405,6 +428,7 @@ impl Default for WidgetConfig {
             taskbar_gauge_width: Some(520.0),
             menu_show_delay_ms: 250,
             screen_dim_percent: 0,
+            screen_brightness_pct: 80,
             auto_clean_ram_interval_enabled: false,
             auto_clean_ram_interval_mins: 15,
             auto_clean_ram_threshold_enabled: false,
@@ -414,6 +438,8 @@ impl Default for WidgetConfig {
             hotspot_max_throughput: true,
             taskbar_fuel_model: "gemini".to_string(),
             taskbar_fuel_mode: "lowest".to_string(),
+            show_taskbar_temps: true,
+            temp_unit_fahrenheit: false,
         }
     }
 }
@@ -444,9 +470,25 @@ impl WidgetConfig {
                 }
             }
         }
-        for m in ["network", "bluetooth", "quota", "rgb", "cpu", "ram", "gpu", "vram", "swap", "disk"] {
+        for m in ["network", "bluetooth", "quota", "rgb", "brightness", "cpu", "ram", "gpu", "vram", "temps", "swap", "disk"] {
             if !cfg.module_order.iter().any(|x| x == m) {
-                if m == "quota" {
+                if m == "brightness" {
+                    if let Some(pos) = cfg.module_order.iter().position(|x| x == "rgb") {
+                        cfg.module_order.insert(pos + 1, m.to_string());
+                    } else if let Some(pos) = cfg.module_order.iter().position(|x| x == "cpu") {
+                        cfg.module_order.insert(pos, m.to_string());
+                    } else {
+                        cfg.module_order.push(m.to_string());
+                    }
+                } else if m == "temps" {
+                    if let Some(pos) = cfg.module_order.iter().position(|x| x == "vram") {
+                        cfg.module_order.insert(pos + 1, m.to_string());
+                    } else if let Some(pos) = cfg.module_order.iter().position(|x| x == "gpu") {
+                        cfg.module_order.insert(pos + 1, m.to_string());
+                    } else {
+                        cfg.module_order.push(m.to_string());
+                    }
+                } else if m == "quota" {
                     if let Some(pos) = cfg.module_order.iter().position(|x| x == "bluetooth") {
                         cfg.module_order.insert(pos + 1, m.to_string());
                     } else if let Some(pos) = cfg.module_order.iter().position(|x| x == "cpu") {
@@ -485,7 +527,9 @@ impl WidgetConfig {
                     "network" => 68.0,
                     "bluetooth" => 90.0,
                     "quota" => 62.0,
+                    "temps" => 62.0,
                     "rgb" => 96.0,
+                    "brightness" => 68.0,
                     _ => 56.0,
                 };
                 cfg.module_heights.insert(m.to_string(), default_h);
@@ -529,7 +573,9 @@ impl WidgetConfig {
                 "network" => 68.0,
                 "bluetooth" => 90.0,
                 "quota" => 62.0,
+                "temps" => 62.0,
                 "rgb" => 64.0,
+                "brightness" => 68.0,
                 _ => 56.0,
             }
         })

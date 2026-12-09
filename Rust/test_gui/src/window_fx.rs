@@ -439,6 +439,82 @@ pub fn set_screen_dimmer(dim_percent: u8) {
     }
 }
 
+/// Reads the laptop's current hardware LCD backlight brightness (0..=100).
+pub fn get_hardware_brightness() -> Option<u8> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty CurrentBrightness)",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Ok(v) = s.parse::<u8>() {
+                return Some(v.min(100));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Sets the laptop's hardware LCD backlight brightness (0..=100) asynchronously via a coalescing
+/// worker thread so rapid slider dragging never blocks the UI thread.
+pub fn set_hardware_brightness(level: u8) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::sync::Once;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        static TARGET_LEVEL: AtomicU8 = AtomicU8::new(255);
+        static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+        static WORKER_INIT: Once = Once::new();
+
+        TARGET_LEVEL.store(level.min(100), Ordering::SeqCst);
+        HAS_PENDING.store(true, Ordering::SeqCst);
+
+        WORKER_INIT.call_once(|| {
+            std::thread::spawn(|| {
+                let mut last_applied: u8 = 255;
+                loop {
+                    if HAS_PENDING.swap(false, Ordering::SeqCst) {
+                        let target = TARGET_LEVEL.load(Ordering::SeqCst);
+                        if target <= 100 && target != last_applied {
+                            let script = format!(
+                                "$m = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) {{ Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Timeout = 0; Brightness = [byte]{} }} | Out-Null }}",
+                                target
+                            );
+                            let _ = Command::new("powershell")
+                                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output();
+                            last_applied = target;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = level;
+    }
+}
+
 /// Checks if the current process is running with Administrator / Root privileges.
 pub fn is_admin() -> bool {
     #[cfg(target_os = "windows")]

@@ -70,6 +70,8 @@ struct TaskbarSmoothState {
     dl: f32,
     ul: f32,
     fuel: f32,
+    cpu_temp_pct: f32,
+    gpu_temp_pct: f32,
     pk_cpu: f32,
     pk_ram: f32,
     pk_gpu: f32,
@@ -89,6 +91,8 @@ impl Default for TaskbarSmoothState {
             dl: 0.0,
             ul: 0.0,
             fuel: 100.0,
+            cpu_temp_pct: 35.0,
+            gpu_temp_pct: 35.0,
             pk_cpu: 0.0,
             pk_ram: 0.0,
             pk_gpu: 0.0,
@@ -358,7 +362,10 @@ impl NetMonitorApp {
         };
         app.sync_graph_settings();
         if app.config.screen_dim_percent > 0 {
+            app.config.screen_brightness_pct = -(app.config.screen_dim_percent as i16);
             window_fx::set_screen_dimmer(app.config.screen_dim_percent);
+        } else if let Some(hw_bri) = window_fx::get_hardware_brightness() {
+            app.config.screen_brightness_pct = hw_bri as i16;
         }
         app
     }
@@ -433,7 +440,8 @@ impl NetMonitorApp {
 
     fn sync_graph_settings(&mut self) {
         let f = self.config.fluid_graphs;
-        let ms = self.config.graph_interval_ms;
+        let ms = self.config.graph_interval_ms.clamp(80, 1000);
+        self.stats.set_poll_interval_ms(ms);
         let theme = self.config.get_theme_palette();
         for g in [
             &mut self.net_graph,
@@ -654,6 +662,8 @@ impl NetMonitorApp {
             let (header_title, label_upper) = match mod_name {
                 "quota" => ("AI FUEL TANK", "AI FUEL"),
                 "rgb" => ("ASUS ROG RGB AURA", "RGB"),
+                "brightness" => ("BRIGHTNESS CONTROLS", "BRIGHTNESS"),
+                "temps" => ("CPU / GPU THERMALS", "TEMPS"),
                 "network" => ("NETWORK THROUGHPUT", "NETWORK"),
                 "bluetooth" => ("BLUETOOTH HUB", "BLUETOOTH"),
                 "cpu" => ("CPU TELEMETRY", "CPU"),
@@ -728,6 +738,61 @@ impl NetMonitorApp {
                 }
                 let hw = self.rgb.get_info();
                 ui.label(RichText::new(hw.device_name).size(9.0).color(theme.text_dim));
+            } else if mod_name == "brightness" {
+                Self::delayed_menu_button(ui, "☀ Screen Brightness Presets", delay_ms, |ui| {
+                    for &(val, lbl) in &[
+                        (100i16, "☀ Max Backlight (100%)"),
+                        (75, "☀ Bright (75%)"),
+                        (50, "◐ Balanced (50%)"),
+                        (25, "☾ Dim Backlight (25%)"),
+                        (0, "☾ Min Backlight (0%)"),
+                        (-30, "🌑 Darker Than Dark (-30%)"),
+                        (-55, "🌑 Night Vision (-55%)"),
+                        (-80, "🌌 Ultra Dark (-80%)"),
+                    ] {
+                        let sel = (self.config.screen_brightness_pct - val).abs() <= 3;
+                        if ui.selectable_label(sel, lbl).clicked() {
+                            self.apply_screen_brightness(val);
+                            ui.close();
+                        }
+                    }
+                });
+                Self::delayed_menu_button(ui, "◈ RGB Brightness Presets", delay_ms, |ui| {
+                    for &(pct, lbl) in &[(100u8, "Max (100%)"), (66, "Medium (66%)"), (33, "Low (33%)"), (0, "Off (0%)")] {
+                        let sel = (self.config.rgb.brightness_pct as i32 - pct as i32).abs() <= 4;
+                        if ui.selectable_label(sel, lbl).clicked() {
+                            self.config.rgb.set_brightness_pct(pct);
+                            self.rgb.apply_settings(&self.config.rgb);
+                            self.config.save();
+                            ui.close();
+                        }
+                    }
+                });
+                if ui.button("↻ Reset Screen Dimmer (Normal)").clicked() {
+                    self.apply_screen_brightness(75);
+                    ui.close();
+                }
+            } else if mod_name == "temps" {
+                Self::delayed_menu_button(ui, "◈ Thermal Gauge Style", delay_ms, |ui| {
+                    let style_ref = &mut self.config.temp_graph_style;
+                    let mut changed = false;
+                    changed |= ui.selectable_value(style_ref, "dash".to_string(), "✦ Theme-Matched Dash (Auto)").clicked();
+                    changed |= ui.selectable_value(style_ref, "twin_dial".to_string(), "◐ Twin Coolant/Oil Dials").clicked();
+                    changed |= ui.selectable_value(style_ref, "digital_bar".to_string(), "▤ Digital Segmented LCD").clicked();
+                    changed |= ui.selectable_value(style_ref, "thermometer".to_string(), "▮ Twin Vertical Thermometers").clicked();
+                    changed |= ui.selectable_value(style_ref, "arc_rings".to_string(), "◯ Minimalist Thermal Rings").clicked();
+                    changed |= ui.selectable_value(style_ref, "hud_telemetry".to_string(), "◈ Cockpit Thermal HUD").clicked();
+                    if changed {
+                        self.config.save();
+                        ui.close();
+                    }
+                });
+                if ui.checkbox(&mut self.config.temp_unit_fahrenheit, "Display in Fahrenheit (°F)").changed() {
+                    self.config.save();
+                }
+                if ui.checkbox(&mut self.config.show_taskbar_temps, "Show Temp Dials in Taskbar").changed() {
+                    self.config.save();
+                }
             } else if mod_name == "quota" {
                 Self::delayed_menu_button(ui, "◈ AI Fuel Gauge Style", delay_ms, |ui| {
                     let style_ref = &mut self.config.quota_graph_style;
@@ -910,6 +975,8 @@ impl NetMonitorApp {
                     "bluetooth" => self.config.show_bluetooth = false,
                     "quota" => self.config.show_model_quota = false,
                     "rgb" => self.config.show_rgb = false,
+                    "brightness" => self.config.show_brightness = false,
+                    "temps" => self.config.show_temps = false,
                     "cpu" => self.config.show_cpu = false,
                     "ram" => self.config.show_ram = false,
                     "gpu" => self.config.show_gpu = false,
@@ -981,6 +1048,9 @@ impl NetMonitorApp {
             if ui.checkbox(&mut self.config.show_rgb, "ASUS ROG RGB LED Controller").changed() {
                 self.config.save();
             }
+            if ui.checkbox(&mut self.config.show_brightness, "Screen & RGB Brightness Sliders").changed() {
+                self.config.save();
+            }
             if ui.checkbox(&mut self.config.show_clients, "Connected Hotspot Devices").changed() {
                 self.config.save();
             }
@@ -994,6 +1064,9 @@ impl NetMonitorApp {
                 self.config.save();
             }
             if ui.checkbox(&mut self.config.show_vram, "VRAM Video Memory Usage").changed() {
+                self.config.save();
+            }
+            if ui.checkbox(&mut self.config.show_temps, "CPU & GPU Temperature Gauges").changed() {
                 self.config.save();
             }
             if ui.checkbox(&mut self.config.show_swap, "SWAP Memory Usage").changed() {
@@ -1271,10 +1344,12 @@ impl NetMonitorApp {
         changed |= ui.checkbox(&mut self.config.show_clients, "Connected Hotspot Devices").changed();
         changed |= ui.checkbox(&mut self.config.show_model_quota, "AI Model Quota (Fuel Tank)").changed();
         changed |= ui.checkbox(&mut self.config.show_rgb, "ASUS ROG RGB LED Controller").changed();
+        changed |= ui.checkbox(&mut self.config.show_brightness, "Screen & RGB Brightness Sliders").changed();
         changed |= ui.checkbox(&mut self.config.show_cpu, "CPU Usage & Top Process").changed();
         changed |= ui.checkbox(&mut self.config.show_ram, "RAM Usage & Top Process").changed();
         changed |= ui.checkbox(&mut self.config.show_gpu, "GPU Usage & Temperature").changed();
         changed |= ui.checkbox(&mut self.config.show_vram, "VRAM Video Memory Usage").changed();
+        changed |= ui.checkbox(&mut self.config.show_temps, "CPU & GPU Temperature Gauges").changed();
         changed |= ui.checkbox(&mut self.config.show_swap, "SWAP Memory Usage").changed();
         changed |= ui.checkbox(&mut self.config.show_disk, "Disk & System Uptime").changed();
         ui.separator();
@@ -1425,14 +1500,13 @@ impl eframe::App for NetMonitorApp {
 
         // Continuous fluid repaint vs interval-based repaint
         if self.config.fluid_graphs {
-            // Smooth ~45-60fps animation for fluid graphs & damped taskbar needles
-            let ms = if self.config.show_taskbar_gauges { 22 } else { 33 };
-            ctx.request_repaint_after(Duration::from_millis(ms));
+            // Smooth ~60fps animation for fluid graphs & damped taskbar needles
+            ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(self.config.graph_interval_ms.max(250)));
+            ctx.request_repaint_after(Duration::from_millis(self.config.graph_interval_ms.clamp(80, 1000)));
         }
         // Skinned themes with animation (Matrix rain, Synthwave grid, ...) need a smoother tick
-        if skins::is_animated(&theme.id) && !self.config.mini_mode {
+        if skins::is_animated(&theme.id) && !self.config.mini_mode && !self.config.fluid_graphs {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
@@ -1554,10 +1628,12 @@ impl eframe::App for NetMonitorApp {
                         "bluetooth" => self.config.show_bluetooth,
                         "quota" => self.config.show_model_quota,
                         "rgb" => self.config.show_rgb,
+                        "brightness" => self.config.show_brightness,
                         "cpu" => self.config.show_cpu,
                         "ram" => self.config.show_ram,
                         "gpu" => self.config.show_gpu,
                         "vram" => self.config.show_vram,
+                        "temps" => self.config.show_temps,
                         "swap" => self.config.show_swap,
                         "disk" => self.config.show_disk,
                         _ => false,
@@ -1925,10 +2001,12 @@ impl NetMonitorApp {
                     "bluetooth" => self.render_bluetooth_contents(ui, theme),
                     "quota" => self.render_quota_contents(ui, mod_h, theme),
                     "rgb" => self.render_rgb_contents(ui, mod_h, theme),
+                    "brightness" => self.render_brightness_contents(ui, mod_h, theme),
                     "cpu" => self.render_cpu_contents(ui, data, mod_h, theme),
                     "ram" => self.render_ram_contents(ui, data, mod_h, theme),
                     "gpu" => self.render_gpu_contents(ui, data, mod_h, theme),
                     "vram" => self.render_vram_contents(ui, data, mod_h, theme),
+                    "temps" => self.render_temps_contents(ui, data, mod_h, theme),
                     "swap" => self.render_swap_contents(ui, data, mod_h, theme),
                     "disk" => self.render_disk_contents(ui, data, mod_h, theme),
                     _ => {}
@@ -2894,6 +2972,267 @@ impl NetMonitorApp {
         }
     }
 
+    fn apply_screen_brightness(&mut self, val: i16) {
+        let v = val.clamp(-90, 100);
+        self.config.screen_brightness_pct = v;
+        if v >= 0 {
+            self.config.screen_dim_percent = 0;
+            window_fx::set_screen_dimmer(0);
+            window_fx::set_hardware_brightness(v as u8);
+        } else {
+            let dim = (-v).min(90) as u8;
+            self.config.screen_dim_percent = dim;
+            window_fx::set_hardware_brightness(0);
+            window_fx::set_screen_dimmer(dim);
+        }
+        self.config.save();
+    }
+
+    fn render_brightness_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        graph_h: f32,
+        theme: &config::ThemePalette,
+    ) {
+        let bar_h = ((graph_h - 32.0) * 0.5).clamp(13.0, 26.0);
+        let avail_w = ui.available_width();
+
+        // 1. SCREEN / BACKLIGHT + DARKER-THAN-DARK SLIDER (-90% .. 0% .. +100%)
+        let scr_val = self.config.screen_brightness_pct.clamp(-90, 100);
+        let is_dark_mode = scr_val < 0;
+        ui.horizontal(|ui| {
+            let icon_lbl = if is_dark_mode { "☾ SCREEN [EXTRA DARK]" } else { "☀ SCREEN BACKLIGHT" };
+            ui.label(
+                RichText::new(icon_lbl)
+                    .color(if is_dark_mode { theme.warning } else { theme.primary })
+                    .monospace()
+                    .strong()
+                    .size(9.5),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let val_txt = if is_dark_mode {
+                    format!("DARK {}%", scr_val)
+                } else {
+                    format!("{}%", scr_val)
+                };
+                ui.label(
+                    RichText::new(val_txt)
+                        .color(if is_dark_mode { theme.warning } else { theme.text_bright })
+                        .monospace()
+                        .strong()
+                        .size(9.5),
+                );
+            });
+        });
+
+        let (scr_rect, scr_resp) = ui.allocate_exact_size(
+            Vec2::new(avail_w, bar_h),
+            egui::Sense::click_and_drag(),
+        );
+        if scr_resp.hovered() || scr_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if scr_resp.clicked() || scr_resp.dragged() {
+            if let Some(pos) = scr_resp.interact_pointer_pos() {
+                let frac = ((pos.x - scr_rect.left()) / scr_rect.width().max(1.0)).clamp(0.0, 1.0);
+                // Map 0.0..=1.0 -> -90..=100 (total span 190)
+                let new_val = (-90.0 + frac * 190.0).round() as i16;
+                if new_val != self.config.screen_brightness_pct {
+                    self.apply_screen_brightness(new_val);
+                }
+            }
+        }
+        {
+            let p = ui.painter_at(scr_rect);
+            p.rect_filled(scr_rect, 4.0, theme.graph_bg);
+            // Zero-point (0% min hardware backlight) sits at 90 / 190 = 0.4737
+            let zero_x = scr_rect.left() + scr_rect.width() * (90.0 / 190.0);
+            // Subtle Darker-Than-Dark zone tint on left of 0%
+            let dark_zone = Rect::from_min_max(
+                pos2(scr_rect.left() + 1.0, scr_rect.top() + 1.0),
+                pos2(zero_x, scr_rect.bottom() - 1.0),
+            );
+            p.rect_filled(
+                dark_zone,
+                3.0,
+                Color32::from_rgba_unmultiplied(theme.warning.r(), theme.warning.g(), theme.warning.b(), 22),
+            );
+
+            let cur_frac = ((self.config.screen_brightness_pct as f32 + 90.0) / 190.0).clamp(0.0, 1.0);
+            let thumb_x = scr_rect.left() + scr_rect.width() * cur_frac;
+
+            if self.config.screen_brightness_pct >= 0 {
+                // Illuminated hardware backlight fill from zero_x -> thumb_x
+                let fill_r = Rect::from_min_max(
+                    pos2(zero_x, scr_rect.top() + 1.5),
+                    pos2(thumb_x.max(zero_x + 1.0), scr_rect.bottom() - 1.5),
+                );
+                p.rect_filled(
+                    fill_r,
+                    2.0,
+                    Color32::from_rgba_unmultiplied(theme.primary.r(), theme.primary.g(), theme.primary.b(), 195),
+                );
+            } else {
+                // Darker-Than-Dark fill from thumb_x -> zero_x in warm amber/night-dimmer glow
+                let fill_r = Rect::from_min_max(
+                    pos2(thumb_x, scr_rect.top() + 1.5),
+                    pos2(zero_x, scr_rect.bottom() - 1.5),
+                );
+                p.rect_filled(
+                    fill_r,
+                    2.0,
+                    Color32::from_rgba_unmultiplied(theme.warning.r(), theme.warning.g(), theme.warning.b(), 190),
+                );
+            }
+
+            // Crisp 0% divider tick (hardware min <-> extra dark threshold)
+            p.line_segment(
+                [pos2(zero_x, scr_rect.top() + 1.0), pos2(zero_x, scr_rect.bottom() - 1.0)],
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(theme.text_bright.r(), theme.text_bright.g(), theme.text_bright.b(), 145)),
+            );
+            // Subtle scale labels inside track
+            p.text(
+                pos2(scr_rect.left() + 4.0, scr_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "DARK",
+                egui::FontId::monospace(7.5),
+                Color32::from_rgba_unmultiplied(theme.text_dim.r(), theme.text_dim.g(), theme.text_dim.b(), 180),
+            );
+            p.text(
+                pos2(zero_x + 3.0, scr_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "0%",
+                egui::FontId::monospace(7.0),
+                Color32::from_rgba_unmultiplied(theme.text_dim.r(), theme.text_dim.g(), theme.text_dim.b(), 160),
+            );
+            p.text(
+                pos2(scr_rect.right() - 4.0, scr_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "MAX",
+                egui::FontId::monospace(7.5),
+                Color32::from_rgba_unmultiplied(theme.text_dim.r(), theme.text_dim.g(), theme.text_dim.b(), 180),
+            );
+
+            // Outer bezel & glowing vertical thumb handle
+            p.rect_stroke(scr_rect, 4.0, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+            let thumb_r = Rect::from_center_size(pos2(thumb_x.clamp(scr_rect.left() + 3.0, scr_rect.right() - 3.0), scr_rect.center().y), Vec2::new(5.0, bar_h - 1.0));
+            p.rect_filled(thumb_r, 2.0, Color32::WHITE);
+        }
+        scr_resp
+            .clone()
+            .on_hover_text("Drag right (0%..100%) for hardware backlight · Drag left (-1%..-90%) for Darker Than Dark night dimmer\nRight-click for quick brightness presets");
+        scr_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("brightness"));
+        });
+
+        ui.add_space(4.0);
+
+        // 2. RGB LED BRIGHTNESS SLIDER (0% Off .. 100% Max)
+        let rgb_pct = if self.config.rgb.enabled {
+            self.config.rgb.brightness_pct.min(100)
+        } else {
+            0
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("◈ RGB LED BRIGHTNESS")
+                    .color(theme.secondary)
+                    .monospace()
+                    .strong()
+                    .size(9.5),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let rgb_txt = if rgb_pct == 0 { "OFF".to_string() } else { format!("{}%", rgb_pct) };
+                ui.label(
+                    RichText::new(rgb_txt)
+                        .color(if rgb_pct == 0 { theme.text_dim } else { theme.text_bright })
+                        .monospace()
+                        .strong()
+                        .size(9.5),
+                );
+            });
+        });
+
+        let (rgb_rect, rgb_resp) = ui.allocate_exact_size(
+            Vec2::new(avail_w, bar_h),
+            egui::Sense::click_and_drag(),
+        );
+        if rgb_resp.hovered() || rgb_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if rgb_resp.clicked() || rgb_resp.dragged() {
+            if let Some(pos) = rgb_resp.interact_pointer_pos() {
+                let frac = ((pos.x - rgb_rect.left()) / rgb_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let new_pct = (frac * 100.0).round() as u8;
+                if new_pct != rgb_pct {
+                    self.config.rgb.set_brightness_pct(new_pct);
+                    self.rgb.apply_settings(&self.config.rgb);
+                    self.config.save();
+                }
+            }
+        }
+        {
+            let p = ui.painter_at(rgb_rect);
+            p.rect_filled(rgb_rect, 4.0, theme.graph_bg);
+
+            let fill_frac = rgb_pct as f32 / 100.0;
+            let thumb_x = rgb_rect.left() + rgb_rect.width() * fill_frac;
+
+            let [cr, cg, cb] = self.config.rgb.color1;
+            let rgb_col = if cr == 0 && cg == 0 && cb == 0 {
+                theme.secondary
+            } else {
+                Color32::from_rgb(cr, cg, cb)
+            };
+
+            if fill_frac > 0.01 {
+                let fill_r = Rect::from_min_max(
+                    pos2(rgb_rect.left() + 1.5, rgb_rect.top() + 1.5),
+                    pos2(thumb_x.max(rgb_rect.left() + 2.5), rgb_rect.bottom() - 1.5),
+                );
+                p.rect_filled(
+                    fill_r,
+                    2.5,
+                    Color32::from_rgba_unmultiplied(rgb_col.r(), rgb_col.g(), rgb_col.b(), 205),
+                );
+            }
+
+            // Hardware step notches at 33% and 66%
+            for &step in &[0.333f32, 0.666f32] {
+                let sx = rgb_rect.left() + rgb_rect.width() * step;
+                p.line_segment(
+                    [pos2(sx, rgb_rect.top() + 2.0), pos2(sx, rgb_rect.bottom() - 2.0)],
+                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                );
+            }
+
+            p.text(
+                pos2(rgb_rect.left() + 4.0, rgb_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "OFF",
+                egui::FontId::monospace(7.5),
+                Color32::from_rgba_unmultiplied(theme.text_dim.r(), theme.text_dim.g(), theme.text_dim.b(), 180),
+            );
+            p.text(
+                pos2(rgb_rect.right() - 4.0, rgb_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "MAX",
+                egui::FontId::monospace(7.5),
+                Color32::from_rgba_unmultiplied(theme.text_dim.r(), theme.text_dim.g(), theme.text_dim.b(), 180),
+            );
+
+            p.rect_stroke(rgb_rect, 4.0, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+            let thumb_r = Rect::from_center_size(pos2(thumb_x.clamp(rgb_rect.left() + 3.0, rgb_rect.right() - 3.0), rgb_rect.center().y), Vec2::new(5.0, bar_h - 1.0));
+            p.rect_filled(thumb_r, 2.0, Color32::WHITE);
+        }
+        rgb_resp
+            .clone()
+            .on_hover_text("Drag to adjust ASUS ROG RGB LED Brightness (0%..100%)\nRight-click for quick brightness presets");
+        rgb_resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("brightness"));
+        });
+    }
+
     fn render_rgb_studio_modal(&mut self, ctx: &egui::Context, theme: &config::ThemePalette) {
         let mut open = self.show_rgb_studio_modal;
         let hw = self.rgb.get_info();
@@ -3432,6 +3771,41 @@ impl NetMonitorApp {
         });
     }
 
+    fn render_temps_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &stats::SystemStatsData,
+        graph_h: f32,
+        theme: &config::ThemePalette,
+    ) {
+        let anim_t = ui.input(|i| i.time) as f32;
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), graph_h),
+            egui::Sense::click(),
+        );
+        let painter = ui.painter_at(rect);
+        crate::skins::draw_temp_gauge(
+            &painter,
+            rect,
+            data.cpu_temp_c,
+            data.gpu_temp_c,
+            self.config.temp_unit_fahrenheit,
+            theme,
+            anim_t,
+            &self.config.temp_graph_style,
+        );
+        let cpu_f = data.cpu_temp_c * 9.0 / 5.0 + 32.0;
+        let gpu_f = data.gpu_temp_c * 9.0 / 5.0 + 32.0;
+        let tip = format!(
+            "CPU & GPU Thermals (Right-click to change style or °C/°F)\nCPU Temp: {:.1}°C ({:.0}°F)\nGPU Temp: {:.1}°C ({:.0}°F)",
+            data.cpu_temp_c, cpu_f, data.gpu_temp_c, gpu_f
+        );
+        resp.clone().on_hover_text(tip);
+        resp.context_menu(|ui| {
+            self.render_global_context_menu(ui, Some("temps"));
+        });
+    }
+
     fn render_swap_contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -3938,6 +4312,9 @@ impl NetMonitorApp {
                     if ui.checkbox(&mut self.config.show_vram, "VRAM Video Memory Usage").changed() {
                         self.config.save();
                     }
+                    if ui.checkbox(&mut self.config.show_temps, "CPU & GPU Temperature Gauges").changed() {
+                        self.config.save();
+                    }
                     if ui.checkbox(&mut self.config.show_swap, "SWAP Usage").changed() {
                         self.config.save();
                     }
@@ -3948,6 +4325,9 @@ impl NetMonitorApp {
                         self.config.save();
                     }
                     if ui.checkbox(&mut self.config.show_rgb, "ASUS ROG RGB LED Controller").changed() {
+                        self.config.save();
+                    }
+                    if ui.checkbox(&mut self.config.show_brightness, "Screen & RGB Brightness Sliders").changed() {
                         self.config.save();
                     }
                     if ui.checkbox(&mut self.config.show_hotspot_controls, "Hotspot Toggle & Controls Footer").changed() {
@@ -4320,11 +4700,12 @@ impl NetMonitorApp {
         let (_wa_l, _wa_t, _wa_r, wa_b) = window_fx::get_work_area();
         let tb_height = (scr_h - wa_b).max(36.0).min(64.0);
 
-        let saved_w = self.config.taskbar_gauge_width.unwrap_or(520.0f32);
+        let saved_w = self.config.taskbar_gauge_width.unwrap_or(580.0f32);
+        let min_auto_w = if self.config.show_taskbar_temps { 620.0f32 } else { 520.0f32 };
         let gauge_w = if saved_w < 500.0 {
-            520.0f32
+            min_auto_w
         } else {
-            saved_w.clamp(380.0, 750.0)
+            saved_w.clamp(380.0, 920.0)
         };
         let gauge_h = (tb_height - 6.0).max(36.0);
         let default_x = 48.0f32; // Lower-left empty space on Windows 11 taskbar
@@ -4398,7 +4779,8 @@ impl NetMonitorApp {
         let dt = self.tb_smooth.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.1);
         self.tb_smooth.last_frame = Instant::now();
         let alpha = if self.config.fluid_graphs {
-            1.0 - (-8.0 * dt).exp()
+            let tau = (self.config.graph_interval_ms as f32 / 1000.0).clamp(0.08, 0.75) * 0.45;
+            1.0 - (-dt / tau).exp()
         } else {
             1.0
         };
@@ -4412,9 +4794,13 @@ impl NetMonitorApp {
         smooth_step(&mut self.tb_smooth.ram, sys_data.ram_percent);
         smooth_step(&mut self.tb_smooth.gpu, sys_data.gpu_percent);
         smooth_step(&mut self.tb_smooth.vram, sys_data.vram_percent);
+        let target_cpu_temp_pct = ((sys_data.cpu_temp_c - 30.0) / 70.0 * 100.0).clamp(0.0, 100.0);
+        let target_gpu_temp_pct = ((sys_data.gpu_temp_c - 30.0) / 70.0 * 100.0).clamp(0.0, 100.0);
         smooth_step(&mut self.tb_smooth.dl, target_dl);
         smooth_step(&mut self.tb_smooth.ul, target_ul);
         smooth_step(&mut self.tb_smooth.fuel, target_fuel);
+        smooth_step(&mut self.tb_smooth.cpu_temp_pct, target_cpu_temp_pct);
+        smooth_step(&mut self.tb_smooth.gpu_temp_pct, target_gpu_temp_pct);
 
         let decay = 8.0 * dt;
         let update_peak = |pk: &mut f32, val: f32| {
@@ -4433,10 +4819,13 @@ impl NetMonitorApp {
 
         let sm = self.tb_smooth;
         let fluid_on = self.config.fluid_graphs;
+        let tb_interval_ms = self.config.graph_interval_ms.clamp(80, 1000);
 
         ctx.show_viewport_immediate(vp_id, vp_builder, |vp_ctx, _class| {
             if fluid_on {
-                vp_ctx.request_repaint_after(Duration::from_millis(22));
+                vp_ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                vp_ctx.request_repaint_after(Duration::from_millis(tb_interval_ms));
             }
             // Sculpted unified sports-car instrument binnacle (full stadium pill housing with layered glass sheen)
             let dash_fill = Color32::from_rgb(
@@ -4491,7 +4880,7 @@ impl NetMonitorApp {
                     }
                     if resize_resp.dragged() {
                         let delta = resize_resp.drag_delta().x;
-                        let new_w = (gauge_w + delta).clamp(380.0, 750.0);
+                        let new_w = (gauge_w + delta).clamp(380.0, 920.0);
                         set_width = Some(new_w);
                     }
 
@@ -4545,9 +4934,12 @@ impl NetMonitorApp {
                         }
 
                         let show_quota = self.config.show_model_quota;
-                        let count = if show_quota { 7.0 } else { 6.0 };
+                        let show_tb_temps = self.config.show_taskbar_temps;
+                        let mut count = 6.0f32;
+                        if show_quota { count += 1.0; }
+                        if show_tb_temps { count += 2.0; }
                         let fixed_overhead = 10.0 + (count + 1.0) * 2.0 + 4.0;
-                        let sub_w = ((ui.available_width() - fixed_overhead) / count).floor().max(46.0);
+                        let sub_w = ((ui.available_width() - fixed_overhead) / count).floor().max(42.0);
 
                         // 1. CPU Dial
                         let cpu_val = format!("{:.0}", sm.cpu);
@@ -4704,6 +5096,49 @@ impl NetMonitorApp {
                             }
                             gauge_rects.push(("fuel", fuel_rect));
                         }
+
+                        if show_tb_temps {
+                            let fahr = self.config.temp_unit_fahrenheit;
+                            let fmt_short_temp = |tc: f32| {
+                                if tc <= 1.0 {
+                                    "--".to_string()
+                                } else if fahr {
+                                    format!("{:.0}°", tc * 9.0 / 5.0 + 32.0)
+                                } else {
+                                    format!("{:.0}°", tc)
+                                }
+                            };
+
+                            // 8. CPU Temperature Dial
+                            let ct_val = fmt_short_temp(sys_data.cpu_temp_c);
+                            let ct_rect = Self::draw_micro_gauge(
+                                ui,
+                                "CPU°",
+                                sm.cpu_temp_pct,
+                                &ct_val,
+                                sub_w,
+                                gauge_h - 4.0,
+                                0.0,
+                                theme,
+                                false,
+                            );
+                            gauge_rects.push(("cpu_temp", ct_rect));
+
+                            // 9. GPU Temperature Dial
+                            let gt_val = fmt_short_temp(sys_data.gpu_temp_c);
+                            let gt_rect = Self::draw_micro_gauge(
+                                ui,
+                                "GPU°",
+                                sm.gpu_temp_pct,
+                                &gt_val,
+                                sub_w,
+                                gauge_h - 4.0,
+                                0.0,
+                                theme,
+                                false,
+                            );
+                            gauge_rects.push(("gpu_temp", gt_rect));
+                        }
                     });
 
                     // Determine which specific gauge (or the bar grip) was right-clicked
@@ -4747,8 +5182,9 @@ impl NetMonitorApp {
             let menu_h = match active_target.as_str() {
                 "ram" => 245.0f32,
                 "fuel" => 320.0f32,
+                "cpu_temp" | "gpu_temp" => 235.0f32,
                 "dl" | "ul" => 225.0f32,
-                "bar" => 235.0f32,
+                "bar" => 260.0f32,
                 _ => 185.0f32,
             };
             let menu_x = self.taskbar_context_menu_x.clamp(8.0, (scr_w - menu_w - 8.0).max(8.0));
@@ -5049,6 +5485,48 @@ impl NetMonitorApp {
                                     self.config.save();
                                 }
                             }
+                            "cpu_temp" | "gpu_temp" => {
+                                let hdr = if active_target == "cpu_temp" { "◈ CPU TEMP MICRO-GAUGE" } else { "◈ GPU TEMP MICRO-GAUGE" };
+                                ui.label(RichText::new(hdr).strong().color(theme.primary));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "CPU: {:.0}°C ({:.0}°F) · GPU: {:.0}°C ({:.0}°F)",
+                                        sys_data.cpu_temp_c,
+                                        sys_data.cpu_temp_c * 9.0 / 5.0 + 32.0,
+                                        sys_data.gpu_temp_c,
+                                        sys_data.gpu_temp_c * 9.0 / 5.0 + 32.0
+                                    ))
+                                    .size(9.5)
+                                    .color(theme.text_dim),
+                                );
+                                ui.separator();
+                                if ui.checkbox(&mut self.config.temp_unit_fahrenheit, "Display in Fahrenheit (°F)").changed() {
+                                    self.config.save();
+                                }
+                                ui.label(RichText::new("Desktop Thermal Gauge Style:").size(9.5).color(theme.secondary));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(id, lbl) in &[
+                                        ("dash", "Auto"),
+                                        ("twin_dial", "Dials"),
+                                        ("digital_bar", "LCD"),
+                                        ("thermometer", "Therm"),
+                                        ("arc_rings", "Rings"),
+                                        ("hud_telemetry", "HUD"),
+                                    ] {
+                                        if ui.selectable_label(self.config.temp_graph_style == id, lbl).clicked() {
+                                            self.config.temp_graph_style = id.to_string();
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                                if ui.checkbox(&mut self.config.show_temps, "Show Temps in Main Widget").changed() {
+                                    self.config.save();
+                                }
+                                if ui.checkbox(&mut self.config.show_taskbar_temps, "Show Temp Dials in Taskbar").changed() {
+                                    self.config.save();
+                                }
+                            }
                             _ => {
                                 // "bar" — Taskbar Cluster Layout & Position Controls
                                 ui.label(RichText::new("⚙ TASKBAR GAUGE CLUSTER").strong().color(theme.primary));
@@ -5070,10 +5548,10 @@ impl NetMonitorApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     for &(lbl, w_val) in &[
-                                        ("460px", 460.0f32),
-                                        ("520px", 520.0),
-                                        ("580px", 580.0),
-                                        ("640px", 640.0),
+                                        ("520px", 520.0f32),
+                                        ("600px", 600.0),
+                                        ("680px", 680.0),
+                                        ("760px", 760.0),
                                     ] {
                                         let active = (gauge_w - w_val).abs() < 15.0;
                                         if ui.selectable_label(active, lbl).clicked() {
@@ -5084,6 +5562,9 @@ impl NetMonitorApp {
                                 });
                                 ui.separator();
                                 if ui.checkbox(&mut self.config.show_model_quota, "Show AI Fuel Dial").changed() {
+                                    self.config.save();
+                                }
+                                if ui.checkbox(&mut self.config.show_taskbar_temps, "Show CPU & GPU Temp Dials").changed() {
                                     self.config.save();
                                 }
                                 if ui.button("◈ Bring Main Widget to Front").clicked() {
