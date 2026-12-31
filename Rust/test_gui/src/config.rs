@@ -307,6 +307,18 @@ pub struct WidgetConfig {
     pub show_taskbar_temps: bool,
     #[serde(default)]
     pub temp_unit_fahrenheit: bool,
+    #[serde(default = "default_true")]
+    pub cpu_fan_auto: bool,
+    #[serde(default = "default_fan_pct")]
+    pub cpu_fan_pct: u8,
+    #[serde(default = "default_true")]
+    pub gpu_fan_auto: bool,
+    #[serde(default = "default_fan_pct")]
+    pub gpu_fan_pct: u8,
+}
+
+fn default_fan_pct() -> u8 {
+    50
 }
 
 fn default_fuel_model() -> String {
@@ -357,7 +369,7 @@ impl Default for WidgetConfig {
         heights.insert("ram".to_string(), 56.0);
         heights.insert("gpu".to_string(), 56.0);
         heights.insert("vram".to_string(), 56.0);
-        heights.insert("temps".to_string(), 62.0);
+        heights.insert("temps".to_string(), 108.0);
         heights.insert("swap".to_string(), 56.0);
         heights.insert("disk".to_string(), 56.0);
 
@@ -440,6 +452,10 @@ impl Default for WidgetConfig {
             taskbar_fuel_mode: "lowest".to_string(),
             show_taskbar_temps: true,
             temp_unit_fahrenheit: false,
+            cpu_fan_auto: true,
+            cpu_fan_pct: 50,
+            gpu_fan_auto: true,
+            gpu_fan_pct: 50,
         }
     }
 }
@@ -527,12 +543,18 @@ impl WidgetConfig {
                     "network" => 68.0,
                     "bluetooth" => 90.0,
                     "quota" => 62.0,
-                    "temps" => 62.0,
+                    "temps" => 108.0,
                     "rgb" => 96.0,
                     "brightness" => 68.0,
                     _ => 56.0,
                 };
                 cfg.module_heights.insert(m.to_string(), default_h);
+            }
+        }
+        // Upgrade legacy single-row temps height (62px) to comfortably fit paired Temp + Fan rows
+        if let Some(th) = cfg.module_heights.get_mut("temps") {
+            if *th < 96.0 {
+                *th = 108.0;
             }
         }
         if cfg.cpu_graph_style == "dash" {

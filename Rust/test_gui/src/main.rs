@@ -4,6 +4,7 @@
 mod bluetooth;
 mod config;
 mod dummy;
+mod fan;
 mod geo;
 mod globe;
 mod globe_data;
@@ -115,6 +116,7 @@ struct NetMonitorApp {
     tray: SystemTray,
     quota: quota::QuotaCollector,
     rgb: rgb::RgbController,
+    fan: fan::FanController,
 
     // Graphs
     net_graph: FluidGraph,
@@ -315,6 +317,12 @@ impl NetMonitorApp {
         log_info("APP", &format!("NetMonitor initialized. Admin: {}, GPU: {}, Theme: {}", is_admin, gpu_info, theme.name));
 
         let rgb = rgb::RgbController::new(cfg.rgb.clone());
+        let fan = fan::FanController::new(
+            cfg.cpu_fan_auto,
+            cfg.cpu_fan_pct,
+            cfg.gpu_fan_auto,
+            cfg.gpu_fan_pct,
+        );
         let mut app = Self {
             config: cfg,
             stats,
@@ -326,6 +334,7 @@ impl NetMonitorApp {
             tray: SystemTray::new(),
             quota: quota::QuotaCollector::new(),
             rgb,
+            fan,
             net_graph,
             cpu_graph,
             ram_graph,
@@ -791,6 +800,40 @@ impl NetMonitorApp {
                     self.config.save();
                 }
                 if ui.checkbox(&mut self.config.show_taskbar_temps, "Show Temp Dials in Taskbar").changed() {
+                    self.config.save();
+                }
+                ui.separator();
+                let f_tel = self.fan.get_telemetry();
+                ui.label(
+                    RichText::new(format!("🌀 FAN CONTROL ({})", f_tel.backend_name))
+                        .color(theme.primary)
+                        .monospace()
+                        .size(9.5),
+                );
+                let mut fan_changed = false;
+                fan_changed |= ui.checkbox(&mut self.config.cpu_fan_auto, format!("CPU Fan Auto ({} RPM)", f_tel.cpu_rpm)).changed();
+                fan_changed |= ui.checkbox(&mut self.config.gpu_fan_auto, format!("GPU Fan Auto ({} RPM)", f_tel.gpu_rpm)).changed();
+                if ui.button("↺ Restore Both Fans to System Auto").clicked() {
+                    self.config.cpu_fan_auto = true;
+                    self.config.gpu_fan_auto = true;
+                    fan_changed = true;
+                    ui.close();
+                }
+                if ui.button("🚀 Max Cooling Boost (100% Both)").clicked() {
+                    self.config.cpu_fan_auto = false;
+                    self.config.gpu_fan_auto = false;
+                    self.config.cpu_fan_pct = 100;
+                    self.config.gpu_fan_pct = 100;
+                    fan_changed = true;
+                    ui.close();
+                }
+                if fan_changed {
+                    self.fan.update_controls(
+                        self.config.cpu_fan_auto,
+                        self.config.cpu_fan_pct,
+                        self.config.gpu_fan_auto,
+                        self.config.gpu_fan_pct,
+                    );
                     self.config.save();
                 }
             } else if mod_name == "quota" {
@@ -1535,6 +1578,7 @@ impl eframe::App for NetMonitorApp {
 
         self.sample_graphs();
         let sys_data = self.stats.get();
+        self.fan.update_temps(sys_data.cpu_temp_c, sys_data.gpu_temp_c);
 
         // Dynamically update Taskbar & System Tray icon based on Hotspot status & network activity
         let is_hotspot_on = self.hotspot.get_state() == HotspotState::On;
@@ -3771,6 +3815,258 @@ impl NetMonitorApp {
         });
     }
 
+    fn render_fan_control_panel(
+        ui: &mut egui::Ui,
+        label: &str,
+        temp_c: f32,
+        rpm: u32,
+        is_gpu: bool,
+        auto_flag: &mut bool,
+        manual_pct: &mut u8,
+        supported: bool,
+        row_h: f32,
+        theme: &config::ThemePalette,
+    ) -> (bool, bool, egui::Response) {
+        let mut changed = false;
+        let mut save_needed = false;
+        let (eff_pct, safe_min, clamped) = fan::effective_fan_pct(*manual_pct, temp_c, is_gpu);
+
+        let bar_resp = ui
+            .vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+
+                // Top row: Fan Label + Live RPM on left, AUTO checkbox on right
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let rpm_txt = if rpm > 0 {
+                        format!("{} {}RPM", label, rpm)
+                    } else {
+                        format!("{} --", label)
+                    };
+                    let lbl_col = if !*auto_flag && clamped {
+                        theme.warning
+                    } else if !*auto_flag {
+                        theme.primary
+                    } else {
+                        theme.text_dim
+                    };
+                    ui.label(
+                        RichText::new(rpm_txt)
+                            .color(lbl_col)
+                            .monospace()
+                            .strong()
+                            .size(8.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cb_lbl = RichText::new("AUTO")
+                            .color(if *auto_flag { theme.primary } else { theme.text_dim })
+                            .monospace()
+                            .size(8.5);
+                        if ui.checkbox(auto_flag, cb_lbl).changed() {
+                            if !*auto_flag && *manual_pct < safe_min {
+                                *manual_pct = safe_min;
+                            }
+                            changed = true;
+                            save_needed = true;
+                        }
+                    });
+                });
+
+                // Bottom row: Sleek Fan Speed Slider Bar with Thermal Safety Floor Guard
+                let bar_h = (row_h - 21.0).clamp(15.0, 24.0);
+                let avail_w = ui.available_width().max(48.0);
+                let sense = if *auto_flag {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::click_and_drag()
+                };
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, bar_h), sense);
+
+                if !*auto_flag {
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                            let raw_pct = (frac * 100.0).round() as u8;
+                            // Enforce Thermal Safety Floor: never allow spinning slower than safe_min
+                            let guarded_pct = raw_pct.max(safe_min).min(100);
+                            if guarded_pct != *manual_pct {
+                                *manual_pct = guarded_pct;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if resp.drag_stopped() || resp.clicked() {
+                        save_needed = true;
+                    }
+                }
+
+                let p = ui.painter_at(rect);
+                p.rect_filled(rect, 3.5, theme.graph_bg);
+
+                let (disp_eff, disp_safe, disp_clamped) =
+                    fan::effective_fan_pct(*manual_pct, temp_c, is_gpu);
+
+                if *auto_flag {
+                    // System Auto live RPM bar (visual telemetry only)
+                    let est_frac = if rpm > 0 {
+                        (rpm as f32 / 6000.0).clamp(0.04, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if est_frac > 0.01 {
+                        let fill_r = Rect::from_min_max(
+                            pos2(rect.left() + 1.0, rect.top() + 1.5),
+                            pos2(
+                                rect.left() + 1.0 + (rect.width() - 2.0) * est_frac,
+                                rect.bottom() - 1.5,
+                            ),
+                        );
+                        p.rect_filled(
+                            fill_r,
+                            2.0,
+                            Color32::from_rgba_unmultiplied(
+                                theme.secondary.r(),
+                                theme.secondary.g(),
+                                theme.secondary.b(),
+                                85,
+                            ),
+                        );
+                    }
+                    p.rect_stroke(
+                        rect,
+                        3.5,
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(
+                                theme.border.r(),
+                                theme.border.g(),
+                                theme.border.b(),
+                                180,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let auto_txt = if supported {
+                        "SYSTEM AUTO".to_string()
+                    } else {
+                        "AUTO (NO EC)".to_string()
+                    };
+                    p.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        auto_txt,
+                        egui::FontId::monospace(8.5),
+                        theme.text_dim,
+                    );
+                } else {
+                    // Manual Override Bar with visible Thermal Safety Floor Lock Zone
+                    let safe_frac = (disp_safe as f32 / 100.0).clamp(0.0, 1.0);
+                    let eff_frac = (disp_eff as f32 / 100.0).clamp(0.0, 1.0);
+                    let safe_x = rect.left() + rect.width() * safe_frac;
+                    let thumb_x = rect.left() + rect.width() * eff_frac;
+
+                    // Active fill up to effective speed
+                    let fill_col = if disp_clamped || disp_eff >= 90 {
+                        theme.redline
+                    } else if disp_eff >= 72 {
+                        theme.warning
+                    } else {
+                        theme.primary
+                    };
+                    if eff_frac > 0.005 {
+                        let fill_r = Rect::from_min_max(
+                            pos2(rect.left() + 1.0, rect.top() + 1.5),
+                            pos2(thumb_x.max(rect.left() + 2.0), rect.bottom() - 1.5),
+                        );
+                        p.rect_filled(
+                            fill_r,
+                            2.0,
+                            Color32::from_rgba_unmultiplied(
+                                fill_col.r(),
+                                fill_col.g(),
+                                fill_col.b(),
+                                180,
+                            ),
+                        );
+                    }
+
+                    // Visible red-tinted Thermal Safety Floor zone on left (0% .. safe_min%)
+                    if disp_safe > 0 {
+                        let guard_r = Rect::from_min_max(
+                            pos2(rect.left() + 1.0, rect.top() + 1.0),
+                            pos2(safe_x.max(rect.left() + 2.0), rect.bottom() - 1.0),
+                        );
+                        p.rect_filled(
+                            guard_r,
+                            2.0,
+                            Color32::from_rgba_unmultiplied(
+                                theme.redline.r(),
+                                theme.redline.g(),
+                                theme.redline.b(),
+                                55,
+                            ),
+                        );
+                        // Safety floor barrier line
+                        p.line_segment(
+                            [pos2(safe_x, rect.top() + 1.0), pos2(safe_x, rect.bottom() - 1.0)],
+                            Stroke::new(1.5, theme.redline),
+                        );
+                    }
+
+                    // Outer bezel & crisp white slider thumb
+                    p.rect_stroke(
+                        rect,
+                        3.5,
+                        Stroke::new(1.0, if disp_clamped { theme.redline } else { theme.border }),
+                        egui::StrokeKind::Inside,
+                    );
+                    let thumb_r = Rect::from_center_size(
+                        pos2(
+                            thumb_x.clamp(rect.left() + 3.0, rect.right() - 3.0),
+                            rect.center().y,
+                        ),
+                        Vec2::new(4.5, bar_h - 1.5),
+                    );
+                    p.rect_filled(thumb_r, 1.5, Color32::WHITE);
+
+                    // Crisp readout text inside bar
+                    let val_txt = if disp_clamped {
+                        format!("SAFE {}%", disp_eff)
+                    } else if disp_safe > 0 {
+                        format!("{}% (MIN {})", disp_eff, disp_safe)
+                    } else {
+                        format!("{}%", disp_eff)
+                    };
+                    p.text(
+                        pos2(rect.right() - 4.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        val_txt,
+                        egui::FontId::monospace(8.5),
+                        Color32::WHITE,
+                    );
+                }
+
+                let tip = if *auto_flag {
+                    format!(
+                        "{} Fan: SYSTEM AUTO ({} RPM)\nUncheck AUTO to manually override fan speed.\nCurrent Thermal Safety Floor at {:.0}°C: >= {}%",
+                        label, rpm, temp_c, safe_min
+                    )
+                } else {
+                    format!(
+                        "{} Fan: MANUAL OVERRIDE -> {}% ({} RPM)\nThermal Safety Floor at {:.0}°C: >= {}% (cannot spin slower for hardware safety)\nTick AUTO to return control to the system.",
+                        label, eff_pct, rpm, temp_c, safe_min
+                    )
+                };
+                resp.on_hover_text(tip)
+            })
+            .inner;
+
+        (changed, save_needed, bar_resp)
+    }
+
     fn render_temps_contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -3779,31 +4075,188 @@ impl NetMonitorApp {
         theme: &config::ThemePalette,
     ) {
         let anim_t = ui.input(|i| i.time) as f32;
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), graph_h),
-            egui::Sense::click(),
-        );
-        let painter = ui.painter_at(rect);
-        crate::skins::draw_temp_gauge(
-            &painter,
-            rect,
-            data.cpu_temp_c,
-            data.gpu_temp_c,
-            self.config.temp_unit_fahrenheit,
-            theme,
-            anim_t,
-            &self.config.temp_graph_style,
-        );
-        let cpu_f = data.cpu_temp_c * 9.0 / 5.0 + 32.0;
-        let gpu_f = data.gpu_temp_c * 9.0 / 5.0 + 32.0;
-        let tip = format!(
-            "CPU & GPU Thermals (Right-click to change style or °C/°F)\nCPU Temp: {:.1}°C ({:.0}°F)\nGPU Temp: {:.1}°C ({:.0}°F)",
-            data.cpu_temp_c, cpu_f, data.gpu_temp_c, gpu_f
-        );
-        resp.clone().on_hover_text(tip);
-        resp.context_menu(|ui| {
-            self.render_global_context_menu(ui, Some("temps"));
+        let f_tel = self.fan.get_telemetry();
+        let any_hot = data.cpu_temp_c >= 85.0 || data.gpu_temp_c >= 85.0;
+
+        // Compact module header bar
+        ui.horizontal(|ui| {
+            let hdr_col = if any_hot {
+                if ((anim_t * 4.0) as i32) % 2 == 0 {
+                    theme.redline
+                } else {
+                    theme.warning
+                }
+            } else {
+                theme.primary
+            };
+            let title = if any_hot {
+                "THERMALS & FANS [HIGH TEMP]"
+            } else {
+                "CPU / GPU THERMALS & FANS"
+            };
+            ui.label(
+                RichText::new(title)
+                    .color(hdr_col)
+                    .monospace()
+                    .strong()
+                    .size(9.5),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let unit = if self.config.temp_unit_fahrenheit { "°F" } else { "°C" };
+                let badge = if f_tel.supported {
+                    format!("{} · {}", f_tel.backend_name, unit)
+                } else {
+                    format!("{} SCALE", unit)
+                };
+                ui.label(
+                    RichText::new(badge)
+                        .color(theme.text_dim)
+                        .monospace()
+                        .size(8.0),
+                );
+            });
         });
+
+        let avail_w = ui.available_width();
+        let body_h = (graph_h - 22.0).max(76.0);
+        let temp_h = (body_h * 0.48).clamp(32.0, 62.0);
+        let fan_h = (body_h - temp_h - 4.0).clamp(34.0, 56.0);
+        let gap = 8.0;
+        let col_w = ((avail_w - gap) * 0.5).max(90.0);
+
+        let mut fan_changed = false;
+        let mut fan_save = false;
+
+        // 2-COLUMN PAIRED LAYOUT: Left = CPU (Temp + Fan below) | Right = GPU (Temp + Fan below)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            // LEFT COLUMN: CPU TEMP -> CPU FAN DIRECTLY UNDERNEATH
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, body_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(col_w, temp_h), egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    crate::skins::draw_single_temp_gauge(
+                        &painter,
+                        rect,
+                        "CPU TEMP",
+                        data.cpu_temp_c,
+                        self.config.temp_unit_fahrenheit,
+                        theme,
+                        anim_t,
+                        &self.config.temp_graph_style,
+                    );
+                    let cpu_f = data.cpu_temp_c * 9.0 / 5.0 + 32.0;
+                    resp.clone().on_hover_text(format!(
+                        "CPU Temp: {:.1}°C ({:.0}°F)\nCPU Fan: {} RPM\nRight-click for gauge styles & fan presets",
+                        data.cpu_temp_c, cpu_f, f_tel.cpu_rpm
+                    ));
+                    resp.context_menu(|ui| {
+                        self.render_global_context_menu(ui, Some("temps"));
+                    });
+
+                    let fan_resp = Self::render_fan_control_panel(
+                        ui,
+                        "CPU FAN",
+                        data.cpu_temp_c,
+                        f_tel.cpu_rpm,
+                        false,
+                        &mut self.config.cpu_fan_auto,
+                        &mut self.config.cpu_fan_pct,
+                        f_tel.supported,
+                        fan_h,
+                        theme,
+                    );
+                    fan_changed |= fan_resp.0;
+                    fan_save |= fan_resp.1;
+                    fan_resp.2.context_menu(|ui| {
+                        self.render_global_context_menu(ui, Some("temps"));
+                    });
+                },
+            );
+
+            // Subtle vertical center divider between CPU and GPU columns
+            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(gap, body_h), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    pos2(sep_r.center().x, sep_r.top() + 3.0),
+                    pos2(sep_r.center().x, sep_r.bottom() - 3.0),
+                ],
+                Stroke::new(
+                    0.8,
+                    Color32::from_rgba_unmultiplied(
+                        theme.border.r(),
+                        theme.border.g(),
+                        theme.border.b(),
+                        120,
+                    ),
+                ),
+            );
+
+            // RIGHT COLUMN: GPU TEMP -> GPU FAN DIRECTLY UNDERNEATH
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, body_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(col_w, temp_h), egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    crate::skins::draw_single_temp_gauge(
+                        &painter,
+                        rect,
+                        "GPU TEMP",
+                        data.gpu_temp_c,
+                        self.config.temp_unit_fahrenheit,
+                        theme,
+                        anim_t,
+                        &self.config.temp_graph_style,
+                    );
+                    let gpu_f = data.gpu_temp_c * 9.0 / 5.0 + 32.0;
+                    resp.clone().on_hover_text(format!(
+                        "GPU Temp: {:.1}°C ({:.0}°F)\nGPU Fan: {} RPM\nRight-click for gauge styles & fan presets",
+                        data.gpu_temp_c, gpu_f, f_tel.gpu_rpm
+                    ));
+                    resp.context_menu(|ui| {
+                        self.render_global_context_menu(ui, Some("temps"));
+                    });
+
+                    let fan_resp = Self::render_fan_control_panel(
+                        ui,
+                        "GPU FAN",
+                        data.gpu_temp_c,
+                        f_tel.gpu_rpm,
+                        true,
+                        &mut self.config.gpu_fan_auto,
+                        &mut self.config.gpu_fan_pct,
+                        f_tel.supported,
+                        fan_h,
+                        theme,
+                    );
+                    fan_changed |= fan_resp.0;
+                    fan_save |= fan_resp.1;
+                    fan_resp.2.context_menu(|ui| {
+                        self.render_global_context_menu(ui, Some("temps"));
+                    });
+                },
+            );
+        });
+
+        if fan_changed {
+            self.fan.update_controls(
+                self.config.cpu_fan_auto,
+                self.config.cpu_fan_pct,
+                self.config.gpu_fan_auto,
+                self.config.gpu_fan_pct,
+            );
+        }
+        if fan_save {
+            self.config.save();
+        }
     }
 
     fn render_swap_contents(

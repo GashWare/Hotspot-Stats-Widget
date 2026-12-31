@@ -1591,6 +1591,38 @@ fn temp_zone_col(temp_c: f32, th: &ThemePalette, t: f32) -> Color32 {
     }
 }
 
+/// Draws a single thermal gauge (CPU or GPU) in the requested style / active theme.
+pub fn draw_single_temp_gauge(
+    p: &Painter,
+    r: Rect,
+    label: &str,
+    temp_c: f32,
+    fahrenheit: bool,
+    th: &ThemePalette,
+    t: f32,
+    style: &str,
+) {
+    if r.width() < 40.0 || r.height() < 14.0 {
+        return;
+    }
+    match style {
+        "twin_dial" => draw_temp_dial(p, r, label, temp_c, fahrenheit, th, t),
+        "digital_bar" => draw_temp_segmented_bar(p, r, label, temp_c, fahrenheit, th, t, true),
+        "thermometer" => draw_temp_thermometer(p, r, label, temp_c, fahrenheit, th, t),
+        "arc_rings" => draw_temp_ring(p, r, label, temp_c, fahrenheit, th, t),
+        "hud_telemetry" => draw_temp_hud(p, r, label, temp_c, fahrenheit, th, t),
+        _ => match th.id.as_str() {
+            "ferrari_dash" => draw_temp_dial(p, r, label, temp_c, fahrenheit, th, t),
+            "corvette_red" => draw_temp_segmented_bar(p, r, label, temp_c, fahrenheit, th, t, true),
+            "nissan_300zx" | "vfd_green" => {
+                draw_temp_segmented_bar(p, r, label, temp_c, fahrenheit, th, t, false)
+            }
+            "hackers" | "matrix" => draw_temp_hud(p, r, label, temp_c, fahrenheit, th, t),
+            _ => draw_temp_classic_bar(p, r, label, temp_c, fahrenheit, th, t),
+        },
+    }
+}
+
 pub fn draw_temp_gauge(
     p: &Painter,
     rect: Rect,
@@ -1634,53 +1666,8 @@ pub fn draw_temp_gauge(
     let left_r = Rect::from_min_size(body_rect.min, Vec2::new(half_w, body_rect.height()));
     let right_r = Rect::from_min_size(pos2(body_rect.left() + half_w + gap, body_rect.top()), Vec2::new(half_w, body_rect.height()));
 
-    match style {
-        "twin_dial" => {
-            draw_temp_dial(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-            draw_temp_dial(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-        }
-        "digital_bar" => {
-            draw_temp_segmented_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, true);
-            draw_temp_segmented_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, true);
-        }
-        "thermometer" => {
-            draw_temp_thermometer(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-            draw_temp_thermometer(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-        }
-        "arc_rings" => {
-            draw_temp_ring(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-            draw_temp_ring(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-        }
-        "hud_telemetry" => {
-            draw_temp_hud(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-            draw_temp_hud(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-        }
-        _ => {
-            // "dash" — automatically adapts to the active NetMonitor theme
-            match th.id.as_str() {
-                "ferrari_dash" => {
-                    draw_temp_dial(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-                    draw_temp_dial(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-                }
-                "corvette_red" => {
-                    draw_temp_segmented_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, true);
-                    draw_temp_segmented_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, true);
-                }
-                "nissan_300zx" | "vfd_green" => {
-                    draw_temp_segmented_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, false);
-                    draw_temp_segmented_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, false);
-                }
-                "hackers" | "matrix" => {
-                    draw_temp_hud(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-                    draw_temp_hud(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-                }
-                _ => {
-                    draw_temp_classic_bar(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t);
-                    draw_temp_classic_bar(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t);
-                }
-            }
-        }
-    }
+    draw_single_temp_gauge(p, left_r, "CPU TEMP", cpu_temp_c, fahrenheit, th, t, style);
+    draw_single_temp_gauge(p, right_r, "GPU TEMP", gpu_temp_c, fahrenheit, th, t, style);
 }
 
 /// Ferrari / Analog Coolant & Oil Temp Dial (C .. H with red overheat zone on RIGHT >= 82°C)

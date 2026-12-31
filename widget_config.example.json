@@ -40,6 +40,7 @@
     "ram": 56.0,
     "gpu": 56.0,
     "vram": 56.0,
+    "temps": 108.0,
     "swap": 56.0,
     "disk": 56.0
   },
@@ -81,5 +82,9 @@
   "taskbar_fuel_model": "gemini",
   "taskbar_fuel_mode": "lowest",
   "show_taskbar_temps": true,
-  "temp_unit_fahrenheit": false
+  "temp_unit_fahrenheit": false,
+  "cpu_fan_auto": true,
+  "cpu_fan_pct": 50,
+  "gpu_fan_auto": true,
+  "gpu_fan_pct": 50
 }
