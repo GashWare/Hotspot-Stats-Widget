@@ -43,7 +43,10 @@
 
 ### 2. 📊 Hardware & System Telemetry
 - **CPU & RAM**: Real-time load percentage, clock frequency (GHz), core counts, package temperatures, and top consumer processes.
-- **CPU & GPU Temperature Gauges + Fan Speed Controllers**: Dedicated paired thermal & cooling module (`temps`) placing live **CPU Fan** and **GPU Fan** controllers (live RPM readout, **`AUTO`** checkbox, and manual override slider) directly next to each respective temperature gauge (6 theme-matched styles, `°C`/`°F` switching, plus taskbar `CPU°`/`GPU°` dials). Powered natively via ASUS ROG `\\.\ATKACPI` kernel IOCTLs on Windows (and `hwmon`/`pwm` on Linux) with a **dual-layer Thermal Safety Floor** (both UI slider lock zone + hardware EC curve guard) that prevents fans from spinning dangerously slowly when temperatures rise and automatically restores System Auto on exit.
+- **CPU & GPU Temperature Gauges + Universal Fan Speed Controllers**: Dedicated 2-column thermal & cooling module (`temps`) placing live **CPU Fan** and **GPU Fan** controllers (live RPM / duty % readout, **`AUTO`** checkbox, and manual override slider) directly underneath each respective temperature gauge (6 theme-matched styles, `°C`/`°F` switching, plus taskbar `CPU°`/`GPU°` dials). Multi-vendor backend chain works out-of-the-box across hardware:
+  - **Windows**: Tier 1 native ASUS `\\.\ATKACPI` (ROG / TUF / Zenbook / VivoBook CPU+GPU EC control), Tier 2 dynamic NVIDIA `nvml.dll` (desktop NVIDIA GPU fan control on any PC brand), Tier 3 optional `LibreHardwareMonitor` / `OpenHardwareMonitor` WMI RPM telemetry bridge.
+  - **Linux**: Multi-`hwmon` independent channel pairing (motherboard Super I/O `nct*`/`it87*` + laptop ECs `asus-nb-wmi`/`thinkpad`/`dell_smm` + GPU `amdgpu`/`nouveau`) plus dynamic `libnvidia-ml.so.1` NVML GPU fan control.
+  - **Dual-Layer Thermal Safety Floor**: Both UI slider lock zone + hardware EC curve guard prevent fans from spinning dangerously slowly when temperatures rise and automatically restore System Auto on exit.
 - **Automated Memory Optimizer**: Built-in `Clean Working Set RAM` engine that safely trims unused process working sets on-demand, on a scheduled interval (e.g., every 15m), or automatically when RAM crosses a threshold (e.g., $\ge 80\%$).
 - **GPU & Dedicated VRAM**: Direct 3D engine utilization percentage, GPU temperatures, and dedicated video RAM tracking with hardware OpenGL acceleration.
 - **SWAP & Storage**: Page file memory monitoring, disk capacity, and real-time system uptime counter.
@@ -113,7 +116,7 @@ Stats Widget/
 │   │   │   ├── quota.rs         # Antigravity Language Server RPC & quota poller
 │   │   │   ├── skins.rs         # Automotive gauge renderers & theme skins
 │   │   │   ├── stats.rs         # Hardware metrics (CPU, RAM, GPU, VRAM, Net)
-│   │   │   ├── fan.rs           # Native ASUS ATKACPI / Linux hwmon fan controller & thermal safety floor
+│   │   │   ├── fan.rs           # Multi-vendor fan controller (ASUS ATKACPI, NVIDIA NVML, LHM WMI, Linux hwmon) & safety floor
 │   │   │   ├── hotspot.rs       # WinRT Windows Mobile Hotspot manager
 │   │   │   ├── bluetooth.rs     # Bluetooth device manager & WinRT APIs
 │   │   │   ├── traffic.rs       # Npcap packet capture & firewall blocker

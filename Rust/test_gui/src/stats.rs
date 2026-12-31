@@ -499,10 +499,25 @@ impl StatsCollector {
                     }
                 }
 
+                let mut gpu_temp = String::new();
+                if let Ok(hw_entries) = fs::read_dir(format!("{}/hwmon", card)) {
+                    for hw in hw_entries.flatten() {
+                        if let Ok(ts) = fs::read_to_string(hw.path().join("temp1_input")) {
+                            if let Ok(milli_c) = ts.trim().parse::<f32>() {
+                                let c = milli_c / 1000.0;
+                                if c > 5.0 && c < 125.0 {
+                                    gpu_temp = format!("{:.0}", c);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 return Some(GpuStatsData {
                     gpu_percent: gpu_pct,
                     gpu_name: "AMD GPU".to_string(),
-                    gpu_temp: String::new(),
+                    gpu_temp,
                     vram_percent: vram_pct,
                     vram_used_gb,
                     vram_total_gb,

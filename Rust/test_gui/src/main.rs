@@ -3820,6 +3820,7 @@ impl NetMonitorApp {
         label: &str,
         temp_c: f32,
         rpm: u32,
+        pct_readback: Option<u8>,
         is_gpu: bool,
         auto_flag: &mut bool,
         manual_pct: &mut u8,
@@ -3830,22 +3831,25 @@ impl NetMonitorApp {
         let mut changed = false;
         let mut save_needed = false;
         let (eff_pct, safe_min, clamped) = fan::effective_fan_pct(*manual_pct, temp_c, is_gpu);
+        let effective_auto = *auto_flag || !supported;
 
         let bar_resp = ui
             .vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
 
-                // Top row: Fan Label + Live RPM on left, AUTO checkbox on right
+                // Top row: Fan Label + Live RPM (or % readback on NVML/PWM) on left, AUTO checkbox on right
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let rpm_txt = if rpm > 0 {
                         format!("{} {}RPM", label, rpm)
+                    } else if let Some(p) = pct_readback {
+                        format!("{} {}%", label, p)
                     } else {
                         format!("{} --", label)
                     };
-                    let lbl_col = if !*auto_flag && clamped {
+                    let lbl_col = if !effective_auto && clamped {
                         theme.warning
-                    } else if !*auto_flag {
+                    } else if !effective_auto {
                         theme.primary
                     } else {
                         theme.text_dim
@@ -3859,30 +3863,32 @@ impl NetMonitorApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let cb_lbl = RichText::new("AUTO")
-                            .color(if *auto_flag { theme.primary } else { theme.text_dim })
+                            .color(if effective_auto { theme.primary } else { theme.text_dim })
                             .monospace()
                             .size(8.5);
-                        if ui.checkbox(auto_flag, cb_lbl).changed() {
-                            if !*auto_flag && *manual_pct < safe_min {
-                                *manual_pct = safe_min;
+                        ui.add_enabled_ui(supported, |ui| {
+                            if ui.checkbox(auto_flag, cb_lbl).changed() {
+                                if !*auto_flag && *manual_pct < safe_min {
+                                    *manual_pct = safe_min;
+                                }
+                                changed = true;
+                                save_needed = true;
                             }
-                            changed = true;
-                            save_needed = true;
-                        }
+                        });
                     });
                 });
 
                 // Bottom row: Sleek Fan Speed Slider Bar with Thermal Safety Floor Guard
                 let bar_h = (row_h - 21.0).clamp(15.0, 24.0);
                 let avail_w = ui.available_width().max(48.0);
-                let sense = if *auto_flag {
+                let sense = if effective_auto {
                     egui::Sense::click()
                 } else {
                     egui::Sense::click_and_drag()
                 };
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, bar_h), sense);
 
-                if !*auto_flag {
+                if !effective_auto {
                     if resp.hovered() || resp.dragged() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
@@ -3909,9 +3915,11 @@ impl NetMonitorApp {
                 let (disp_eff, disp_safe, disp_clamped) =
                     fan::effective_fan_pct(*manual_pct, temp_c, is_gpu);
 
-                if *auto_flag {
-                    // System Auto live RPM bar (visual telemetry only)
-                    let est_frac = if rpm > 0 {
+                if effective_auto {
+                    // System Auto live RPM / PWM % telemetry bar
+                    let est_frac = if let Some(p_val) = pct_readback {
+                        (p_val as f32 / 100.0).clamp(0.0, 1.0)
+                    } else if rpm > 0 {
                         (rpm as f32 / 6000.0).clamp(0.04, 1.0)
                     } else {
                         0.0
@@ -3951,6 +3959,8 @@ impl NetMonitorApp {
                     );
                     let auto_txt = if supported {
                         "SYSTEM AUTO".to_string()
+                    } else if rpm > 0 || pct_readback.is_some() {
+                        "AUTO (READ-ONLY)".to_string()
                     } else {
                         "AUTO (NO EC)".to_string()
                     };
@@ -4164,10 +4174,11 @@ impl NetMonitorApp {
                         "CPU FAN",
                         data.cpu_temp_c,
                         f_tel.cpu_rpm,
+                        f_tel.cpu_pct_readback,
                         false,
                         &mut self.config.cpu_fan_auto,
                         &mut self.config.cpu_fan_pct,
-                        f_tel.supported,
+                        f_tel.cpu_supported,
                         fan_h,
                         theme,
                     );
@@ -4230,10 +4241,11 @@ impl NetMonitorApp {
                         "GPU FAN",
                         data.gpu_temp_c,
                         f_tel.gpu_rpm,
+                        f_tel.gpu_pct_readback,
                         true,
                         &mut self.config.gpu_fan_auto,
                         &mut self.config.gpu_fan_pct,
-                        f_tel.supported,
+                        f_tel.gpu_supported,
                         fan_h,
                         theme,
                     );
